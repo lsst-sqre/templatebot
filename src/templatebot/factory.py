@@ -254,4 +254,5 @@ class Factory:
             ltd_client=self.create_ltd_client(),
             docverse_client=self.create_docverse_client(),
             gafaelfawr_client=self.create_gafaelfawr_client(),
+            slack_alert_client=self.create_slack_alert_client(),
         )

@@ -21,6 +21,7 @@ from gidgethub import BadRequest
 from jinja2 import TemplateSyntaxError
 from pydantic import SecretStr, ValidationError
 from rubin.repertoire import DiscoveryClient
+from safir.slack.webhook import SlackWebhookClient
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
@@ -39,6 +40,7 @@ from templatebot.services.docsregistration import (
 from templatebot.services.template import (
     MAX_SERIAL_ATTEMPTS,
     NoFreeSerialNumberError,
+    SerialNumberSkipReason,
     TemplateRenderError,
     TemplateService,
 )
@@ -107,9 +109,6 @@ DOCVERSE_ORG_URL = f"{DOCVERSE_ORGS_URL}/rubin"
 DOCVERSE_PROJECTS_URL = f"{DOCVERSE_ORG_URL}/projects"
 """Where projects of the ``technote_docverse`` annotation's org are made."""
 
-DOCVERSE_PROJECT_URL = f"{DOCVERSE_PROJECTS_URL}/{DOCVERSE_SLUG}"
-"""The Docverse project the ``technote_docverse`` template would create."""
-
 DOCVERSE_PUBLISHED_URL = "https://testn-001.docs.example.org/"
 """The published URL Docverse reports for the new project."""
 
@@ -135,6 +134,23 @@ creates.
 
 SLACK_USER_ID = "U12345678"
 """The Slack ID of the user who submits the template's modal."""
+
+ALERT_WEBHOOK_URL = "https://hooks.slack.com/services/T000/B000/testing"
+"""The Slack webhook operator alerts are posted to, when configured."""
+
+DOCVERSE_DOCUMENT_SLUG = "testdocverse"
+"""The repository name, and so the Docverse slug, the user chooses for the
+``docverse_document`` template.
+"""
+
+DOCVERSE_DOCUMENT_MODAL_VALUES = {
+    "name": DOCVERSE_DOCUMENT_SLUG,
+    "title": "A Docverse document",
+    "github_org": "lsst-sqre-testing",
+}
+"""Modal values for the ``docverse_document`` template, a Docverse-annotated
+template whose repository name the user chooses.
+"""
 
 
 @dataclass(frozen=True)
@@ -354,11 +370,35 @@ def renderer(monkeypatch: pytest.MonkeyPatch) -> FakeRenderer:
     return fake
 
 
+def make_alert_client(alert_webhook: str | None) -> SlackWebhookClient | None:
+    """Build the operator alert client for a webhook, or `None` without one,
+    as the factory does.
+    """
+    if alert_webhook is None:
+        return None
+    return SlackWebhookClient(
+        hook_url=alert_webhook,
+        application="templatebot",
+        logger=structlog.get_logger("templatebot"),
+    )
+
+
+def alert_fields(request: httpx.Request) -> dict[str, str]:
+    """Map the headings of an operator alert's fields to their text."""
+    fields: dict[str, str] = {}
+    for block in json.loads(request.content)["blocks"]:
+        for field in block.get("fields", []):
+            heading, text = field["text"].split("\n", 1)
+            fields[heading.strip("*")] = text
+    return fields
+
+
 def make_service(
     http_client: httpx2.AsyncClient,
     *,
     github_client: FakeGitHubClient,
     docverse: bool = False,
+    slack_alert_client: SlackWebhookClient | None = None,
 ) -> TemplateService:
     """Build a `TemplateService` wired to fakes for everything but Slack.
 
@@ -366,6 +406,7 @@ def make_service(
     provision their Gafaelfawr GitHub projects, discovering both through
     Repertoire at `REPERTOIRE_URL`. Without it, the service is configured
     as if the Gafaelfawr token or ``REPERTOIRE_BASE_URL`` were unset.
+    Operator alerts go to ``slack_alert_client``, if any.
     """
     logger = structlog.get_logger("templatebot")
     docverse_client: DocverseClient | None = None
@@ -405,6 +446,7 @@ def make_service(
         ),
         docverse_client=docverse_client,
         gafaelfawr_client=gafaelfawr_client,
+        slack_alert_client=slack_alert_client,
     )
 
 
@@ -515,11 +557,79 @@ def safir_error(status_code: int, error_type: str) -> httpx.Response:
     )
 
 
+def taken_docverse_project(
+    *, slug: str = DOCVERSE_SLUG, deleted: bool = False
+) -> httpx.Response:
+    """Build Docverse's answer for a slug an earlier project in the ``rubin``
+    organization has taken.
+
+    Parameters
+    ----------
+    slug
+        The taken slug.
+    deleted
+        Whether the earlier project is soft-deleted.
+    """
+    return httpx.Response(
+        200,
+        json=project_json(
+            org="rubin",
+            slug=slug,
+            title="An earlier document",
+            owner="lsst-sqre-testing",
+            published_url=None if deleted else DOCVERSE_PUBLISHED_URL,
+            deleted=deleted,
+        ),
+    )
+
+
+def mock_docverse_slug(
+    respx_mock: respx.MockRouter,
+    slug: str,
+    *,
+    project: httpx.Response | None = None,
+    steps: list[str] | None = None,
+) -> respx.Route:
+    """Mock Docverse's answer to whether a slug is taken in the ``rubin``
+    organization.
+
+    Parameters
+    ----------
+    respx_mock
+        The respx router.
+    slug
+        The slug to answer for.
+    project
+        A response to return instead of a 404, such as
+        `taken_docverse_project`. The route only matches a request that
+        asks for soft-deleted projects too.
+    steps
+        A step log to record the check in.
+
+    Returns
+    -------
+    respx.Route
+        The route of the slug's project.
+    """
+
+    def get_project(request: httpx.Request) -> httpx.Response:
+        if steps is not None:
+            steps.append("get_docverse_project")
+        if project is not None:
+            return project
+        return safir_error(404, "not_found")
+
+    return respx_mock.get(
+        f"{DOCVERSE_PROJECTS_URL}/{slug}", params={"include_deleted": "true"}
+    ).mock(side_effect=get_project)
+
+
 def mock_docverse_preflight(
     respx_mock: respx.MockRouter,
     *,
     organization: httpx.Response | None = None,
     role: str | None = "admin",
+    slug: str = DOCVERSE_SLUG,
     project: httpx.Response | None = None,
     steps: list[str] | None = None,
 ) -> DocversePreflightRoutes:
@@ -539,10 +649,11 @@ def mock_docverse_preflight(
         A response to return instead of the organization.
     role
         Templatebot's role in the organization, or `None` for no role.
+    slug
+        The new project's slug.
     project
-        A response to return for the new project's slug instead of a 404.
-        The route only matches a request that asks for soft-deleted
-        projects too.
+        A response to return for the new project's slug instead of a 404,
+        as for `mock_docverse_slug`.
     steps
         A step log to record the checks in.
 
@@ -569,20 +680,14 @@ def mock_docverse_preflight(
             orgs.append(organization_summary_json(org="rubin", role=role))
         return httpx.Response(200, json=orgs)
 
-    def get_project(request: httpx.Request) -> httpx.Response:
-        record("get_docverse_project")
-        if project is not None:
-            return project
-        return safir_error(404, "not_found")
-
     return DocversePreflightRoutes(
         organization=respx_mock.get(DOCVERSE_ORG_URL).mock(
             side_effect=get_organization
         ),
         role=respx_mock.get(DOCVERSE_ORGS_URL).mock(side_effect=get_role),
-        project=respx_mock.get(
-            DOCVERSE_PROJECT_URL, params={"include_deleted": "true"}
-        ).mock(side_effect=get_project),
+        project=mock_docverse_slug(
+            respx_mock, slug, project=project, steps=steps
+        ),
     )
 
 
@@ -650,12 +755,14 @@ async def create_project(
     template: ProjectTemplate | str = "safir_fastapi_app",
     git_ref: str = GIT_REF,
     docverse: bool = False,
+    alert_webhook: str | None = None,
 ) -> None:
     """Run ``create_project_from_template`` against the fakes.
 
     The template is either a `ProjectTemplate` or the name of one in the
     test data's ``project_templates`` directory. With ``docverse`` the
     service is configured for Docverse registration, as in `make_service`.
+    With ``alert_webhook`` the service posts operator alerts to it.
     """
     if isinstance(template, str):
         template = ProjectTemplate(
@@ -663,7 +770,10 @@ async def create_project(
         )
     async with httpx2.AsyncClient() as http_client:
         service = make_service(
-            http_client, github_client=github_client, docverse=docverse
+            http_client,
+            github_client=github_client,
+            docverse=docverse,
+            slack_alert_client=make_alert_client(alert_webhook),
         )
         await service.create_project_from_template(
             template=template,
@@ -1980,8 +2090,8 @@ async def test_docverse_missing_from_discovery_fails_preflight(
     renderer: FakeRenderer,
 ) -> None:
     """If service discovery doesn't list Docverse, the creation stops in
-    preflight with a configuration error: the template was rendered, but
-    nothing was created.
+    preflight with a configuration error, found before the template is
+    rendered. Nothing is created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -1999,7 +2109,7 @@ async def test_docverse_missing_from_discovery_fails_preflight(
 
     assert exc_info.value.template_name == "technote_docverse"
     assert "docverse" in exc_info.value.reason
-    assert len(renderer.calls) == 1
+    assert renderer.calls == []
     assert github_client.created == []
     assert git_clone.pushes == []
     assert docverse_route.call_count == 0
@@ -2023,8 +2133,9 @@ async def test_unavailable_docverse_org_fails_preflight(
     renderer: FakeRenderer,
 ) -> None:
     """An annotated organization that doesn't exist, or that templatebot's
-    token can't reach, stops the creation in preflight: nothing is created,
-    and the role and slug are never checked.
+    token can't reach, stops the creation in preflight, before the template
+    is rendered: nothing is created, and the role and slug are never
+    checked.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -2049,7 +2160,7 @@ async def test_unavailable_docverse_org_fails_preflight(
     assert preflight.organization.call_count == 1
     assert preflight.role.call_count == 0
     assert preflight.project.call_count == 0
-    assert len(renderer.calls) == 1
+    assert renderer.calls == []
     assert github_client.created == []
     assert gafaelfawr_route.call_count == 0
     assert docverse_route.call_count == 0
@@ -2067,9 +2178,9 @@ async def test_docverse_role_without_admin_fails_preflight(
     renderer: FakeRenderer,
 ) -> None:
     """Docverse requires the admin role to create a project, so templatebot
-    with any lesser role, or none, stops in preflight with an error naming
-    the organization and the missing admin role. Nothing is created and the
-    slug is never checked.
+    with any lesser role, or none, stops in preflight, before the template
+    is rendered, with an error naming the organization and the missing admin
+    role. Nothing is created and the slug is never checked.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -2094,7 +2205,7 @@ async def test_docverse_role_without_admin_fails_preflight(
     assert (role or "no role") in message
     assert preflight.role.call_count == 1
     assert preflight.project.call_count == 0
-    assert len(renderer.calls) == 1
+    assert renderer.calls == []
     assert github_client.created == []
     assert gafaelfawr_route.call_count == 0
     assert docverse_route.call_count == 0
@@ -2113,9 +2224,10 @@ async def test_taken_docverse_slug_fails_preflight(
     git_clone: FakeGitClone,
     renderer: FakeRenderer,
 ) -> None:
-    """A slug that already names a Docverse project stops the creation in
-    preflight, even if that project is soft-deleted, since Docverse never
-    reuses a slug. Nothing is created.
+    """A slug the user chose that already names a Docverse project stops the
+    creation in preflight, even if that project is soft-deleted, since
+    Docverse never reuses a slug. The user's name is never swapped for
+    another, and nothing is created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -2124,35 +2236,29 @@ async def test_taken_docverse_slug_fails_preflight(
     gafaelfawr_route = mock_gafaelfawr(respx_mock)
     preflight = mock_docverse_preflight(
         respx_mock,
-        project=httpx.Response(
-            200,
-            json=project_json(
-                org="rubin",
-                slug=DOCVERSE_SLUG,
-                title="An earlier technote",
-                owner="lsst-sqre-testing",
-                published_url=DOCVERSE_PUBLISHED_URL,
-                deleted=deleted,
-            ),
+        slug=DOCVERSE_DOCUMENT_SLUG,
+        project=taken_docverse_project(
+            slug=DOCVERSE_DOCUMENT_SLUG, deleted=deleted
         ),
     )
 
     with pytest.raises(DocverseSlugTakenError) as exc_info:
         await create_project(
-            template="technote_docverse",
+            template="docverse_document",
             github_client=github_client,
-            modal_values=DOCVERSE_MODAL_VALUES,
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES,
             docverse=True,
         )
 
     assert exc_info.value.org == "rubin"
-    assert exc_info.value.slug == DOCVERSE_SLUG
+    assert exc_info.value.slug == DOCVERSE_DOCUMENT_SLUG
     assert exc_info.value.deleted is deleted
-    assert DOCVERSE_SLUG in str(exc_info.value)
+    assert DOCVERSE_DOCUMENT_SLUG in str(exc_info.value)
     assert ("soft-deleted" in str(exc_info.value)) is deleted
     assert preflight.project.call_count == 1
     assert len(renderer.calls) == 1
     assert github_client.created == []
+    assert github_client.refused == []
     assert gafaelfawr_route.call_count == 0
     assert docverse_route.call_count == 0
     assert git_clone.pushes == []
@@ -2796,7 +2902,13 @@ async def test_technote_creation_gives_up_after_the_attempt_limit(
         "testn-003",
     )
     assert exc_info.value.github_owner == TECHNOTE_OWNER
-    assert "testn-001, testn-002, testn-003" in str(exc_info.value)
+    assert [skip.reason for skip in exc_info.value.skipped] == [
+        SerialNumberSkipReason.github_name_conflict
+    ] * MAX_SERIAL_ATTEMPTS
+    assert (
+        "testn-001 (GitHub name conflict), testn-002 (GitHub name conflict), "
+        "testn-003 (GitHub name conflict)"
+    ) in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, GitHubRepoNameConflictError)
     assert github_client.refused == ["testn-001", "testn-002", "testn-003"]
     assert github_client.created == []
@@ -2901,10 +3013,7 @@ async def test_docverse_technote_checks_the_slug_of_the_next_number(
         return_value=httpx.Response(200, json=OK)
     )
     docverse_route = mock_docverse(respx_mock)
-    next_slug_route = respx_mock.get(
-        f"{DOCVERSE_PROJECTS_URL}/testn-002",
-        params={"include_deleted": "true"},
-    ).mock(return_value=safir_error(404, "not_found"))
+    next_slug_route = mock_docverse_slug(respx_mock, "testn-002")
     github_client.taken = {DOCVERSE_SLUG}
 
     await create_project(
@@ -2920,3 +3029,291 @@ async def test_docverse_technote_checks_the_slug_of_the_next_number(
     body = json.loads(docverse_route.calls[0].request.content)
     assert body["slug"] == "testn-002"
     assert body["github"] == {"owner": TECHNOTE_OWNER, "repo": "testn-002"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_organization_is_checked_once_across_attempts(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The preflight checks that don't depend on the repository name, the
+    Docverse organization and templatebot's admin role in it, run once per
+    creation, while the slug of each number tried is checked on its own
+    attempt.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    preflight = mock_docverse_preflight(respx_mock)
+    next_slug_route = mock_docverse_slug(respx_mock, "testn-002")
+    github_client.taken = {DOCVERSE_SLUG}
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert github_client.refused == [DOCVERSE_SLUG]
+    assert preflight.organization.call_count == 1
+    assert preflight.role.call_count == 1
+    assert preflight.project.call_count == 1
+    assert next_slug_route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["live", "soft-deleted"]
+)
+async def test_taken_docverse_slug_of_a_technote_moves_on_to_the_next_number(
+    deleted: bool,  # noqa: FBT001
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A technote number that is free on GitHub but whose slug is taken in
+    Docverse, even by a soft-deleted project, is skipped instead of failing
+    the request, since the user can't choose the number. The technote is
+    created with the next number free in both, rendered with that number,
+    and no repository is ever attempted with the skipped one.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, project=taken_docverse_project(deleted=deleted)
+    )
+    next_slug_route = mock_docverse_slug(respx_mock, "testn-002")
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert next_slug_route.call_count == 1
+    assert github_client.refused == []
+    assert [repo["name"] for repo in github_client.created] == ["testn-002"]
+    assert [
+        call["template_values"]["serial_number"] for call in renderer.calls
+    ] == ["001", "002"]
+    assert git_clone.paths == [renderer.project_dirs[-1]]
+    assert git_clone.pushes == [
+        f"https://github.com/{TECHNOTE_OWNER}/testn-002"
+    ]
+    provisioned = json.loads(gafaelfawr_route.calls[0].request.content)
+    assert provisioned["repository"] == f"{TECHNOTE_OWNER}/testn-002"
+    assert json.loads(docverse_route.calls[0].request.content)["slug"] == (
+        "testn-002"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_skipped_docverse_slug_is_logged(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A technote number skipped because its Docverse slug is taken is
+    logged as a skipped serial number, with the number, the reason and the
+    attempt, and with the Docverse organization, the slug and whether its
+    project is soft-deleted. Without an operator alert webhook, this warning
+    is the only report of the skip.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, project=taken_docverse_project(deleted=True)
+    )
+    mock_docverse_slug(respx_mock, "testn-002")
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    events = [
+        entry for entry in logs if entry["event"] == "serial_number_skipped"
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["log_level"] == "warning"
+    assert (event["serial_number"], event["reason"], event["attempt"]) == (
+        1,
+        "docverse_slug_taken",
+        1,
+    )
+    assert event["github_repo"] == f"{TECHNOTE_OWNER}/{DOCVERSE_SLUG}"
+    assert event["docverse_org"] == "rubin"
+    assert event["docverse_slug"] == DOCVERSE_SLUG
+    assert event["docverse_project_deleted"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["live", "soft-deleted"]
+)
+async def test_skipped_docverse_slug_alerts_the_operator(
+    deleted: bool,  # noqa: FBT001
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """Operators get an informational alert for a technote number skipped
+    because its Docverse slug is taken, even though the creation goes on to
+    succeed, since they may want to clear the slug. It names the request,
+    the Docverse organization, the slug and whether its project is
+    soft-deleted. Like the unknown-author alert, it carries no exception.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, project=taken_docverse_project(deleted=deleted)
+    )
+    mock_docverse_slug(respx_mock, "testn-002")
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+        alert_webhook=ALERT_WEBHOOK_URL,
+    )
+
+    assert [repo["name"] for repo in github_client.created] == ["testn-002"]
+    assert alert_route.call_count == 1
+    request = alert_route.calls[0].request
+    assert alert_fields(request) == {
+        "Template": "technote_docverse",
+        "Type": "project",
+        "Channel": CHANNEL_ID,
+        "User": SLACK_USER_ID,
+        "Docverse organization": "rubin",
+        "Skipped slug": DOCVERSE_SLUG,
+        "Soft-deleted": "Yes" if deleted else "No",
+    }
+    alert = request.content.decode()
+    assert f"`{DOCVERSE_SLUG}`" in alert
+    assert "Exception" not in alert
+    assert "Abandoned" not in alert
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_skip_and_github_conflict_share_the_attempts(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """Docverse slugs and GitHub names rule numbers out in the same
+    attempts: a technote whose first number's slug is taken in Docverse and
+    whose second number another creation takes on GitHub is created with
+    the third. Only the Docverse skip alerts the operators.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    docverse_route = mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, project=taken_docverse_project())
+    mock_docverse_slug(respx_mock, "testn-002")
+    mock_docverse_slug(respx_mock, "testn-003")
+    github_client.taken = {"testn-002"}
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+            alert_webhook=ALERT_WEBHOOK_URL,
+        )
+
+    assert github_client.refused == ["testn-002"]
+    assert [repo["name"] for repo in github_client.created] == ["testn-003"]
+    assert json.loads(docverse_route.calls[0].request.content)["slug"] == (
+        "testn-003"
+    )
+    events = [
+        entry for entry in logs if entry["event"] == "serial_number_skipped"
+    ]
+    assert [
+        (event["serial_number"], event["reason"], event["attempt"])
+        for event in events
+    ] == [(1, "docverse_slug_taken", 1), (2, "github_name_conflict", 2)]
+    assert alert_route.call_count == 1
+    skipped_slug = alert_fields(alert_route.calls[0].request)["Skipped slug"]
+    assert skipped_slug == DOCVERSE_SLUG
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_docverse_skips_count_toward_the_attempt_limit(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A number skipped for its Docverse slug uses up an attempt, as a
+    GitHub name conflict does. When every attempt's number is taken either
+    way, the creation is abandoned with nothing created, and the error says
+    why each number was skipped.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    mock_docverse_preflight(respx_mock, project=taken_docverse_project())
+    mock_docverse_slug(respx_mock, "testn-002")
+    mock_docverse_slug(
+        respx_mock,
+        "testn-003",
+        project=taken_docverse_project(slug="testn-003", deleted=True),
+    )
+    github_client.taken = {"testn-002"}
+
+    with pytest.raises(NoFreeSerialNumberError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    error = exc_info.value
+    assert error.serial_numbers == (1, 2, 3)
+    assert [skip.reason for skip in error.skipped] == [
+        SerialNumberSkipReason.docverse_slug_taken,
+        SerialNumberSkipReason.github_name_conflict,
+        SerialNumberSkipReason.docverse_slug_taken,
+    ]
+    assert (
+        "testn-001 (Docverse slug taken in rubin), "
+        "testn-002 (GitHub name conflict), "
+        "testn-003 (Docverse slug taken in rubin by a soft-deleted project)"
+    ) in str(error)
+    assert isinstance(error.__cause__, DocverseSlugTakenError)
+    assert github_client.refused == ["testn-002"]
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []

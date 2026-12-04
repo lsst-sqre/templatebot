@@ -97,6 +97,26 @@ async def test_view_service_gets_the_alert_client(
 
 
 @pytest.mark.asyncio
+async def test_template_service_gets_the_alert_client(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The template service alerts operators about a technote number it
+    skips because its Docverse slug is taken, so it gets the alert client
+    too, including through the view submission service.
+    """
+    assert factory.create_template_service()._slack_alert_client is None
+
+    monkeypatch.setattr(
+        config,
+        "slack_alert_webhook",
+        SecretStr("https://hooks.slack.com/services/T000/B000/xxx"),
+    )
+    assert factory.create_template_service()._slack_alert_client is not None
+    view_service = factory.create_slack_view_service()
+    assert view_service._template_service._slack_alert_client is not None
+
+
+@pytest.mark.asyncio
 async def test_no_discovery_without_repertoire_base_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

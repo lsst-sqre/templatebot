@@ -13,7 +13,6 @@ import structlog
 from pydantic import HttpUrl, SecretStr
 from rubin.squarebot.models.kafka import SquarebotSlackViewSubmissionValue
 from rubin.squarebot.models.slack import SlackTeam, SlackUser
-from safir.slack.webhook import SlackWebhookClient
 from structlog.testing import capture_logs
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
@@ -42,8 +41,11 @@ from templatebot.storage.slack.variablesmodal import (
 )
 from templatebot.templateannotation import TemplateAnnotationError
 from tests.services.template_test import (
+    ALERT_WEBHOOK_URL,
     CHANNEL_ID,
     CHAT_UPDATE_URL,
+    DOCVERSE_DOCUMENT_MODAL_VALUES,
+    DOCVERSE_DOCUMENT_SLUG,
     DOCVERSE_MODAL_VALUES,
     DOCVERSE_PUBLISHED_URL,
     DOCVERSE_REPO_URL,
@@ -58,17 +60,19 @@ from tests.services.template_test import (
     FakeGitClone,
     FakeGitHubClient,
     FakeRenderer,
+    alert_fields,
+    make_alert_client,
     make_service,
     mock_docverse,
     mock_docverse_preflight,
+    mock_docverse_slug,
     mock_gafaelfawr,
     mock_ltd_keeper,
     safir_error,
+    taken_docverse_project,
 )
-from tests.support.docverse import project_json
 
 CHAT_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
-ALERT_WEBHOOK_URL = "https://hooks.slack.com/services/T000/B000/testing"
 AUTHOR_LOOKUP_URL = "https://roundtable.lsst.cloud/ook/authors/nobody"
 
 TEAM_ID = "T12345678"
@@ -148,18 +152,12 @@ async def submit_view(
     """Drive ``handle_view_submission`` against the fakes.
 
     With ``docverse`` the template service is configured for Docverse
-    registration, as in `~tests.services.template_test.make_service`.
+    registration, as in `~tests.services.template_test.make_service`. With
+    ``alert_webhook`` both services post operator alerts to it, as the
+    factory configures them.
     """
     logger = structlog.get_logger("templatebot")
-    alert_client = (
-        SlackWebhookClient(
-            hook_url=alert_webhook,
-            application="templatebot",
-            logger=logger,
-        )
-        if alert_webhook is not None
-        else None
-    )
+    alert_client = make_alert_client(alert_webhook)
     async with httpx2.AsyncClient() as http_client:
         service = SlackViewService(
             logger=logger,
@@ -170,7 +168,10 @@ async def submit_view(
             ),
             repo_manager=cast("RepoManager", FakeRepoManager(template)),
             template_service=make_service(
-                http_client, github_client=github_client, docverse=docverse
+                http_client,
+                github_client=github_client,
+                docverse=docverse,
+                slack_alert_client=alert_client,
             ),
             slack_alert_client=alert_client,
         )
@@ -1199,18 +1200,24 @@ async def test_docverse_role_without_admin_alert_names_the_missing_role(
     assert "uploader" in alert
 
 
-def taken_project(*, deleted: bool) -> httpx.Response:
-    """Build Docverse's answer for a slug an earlier project has taken."""
-    return httpx.Response(
-        200,
-        json=project_json(
-            org="rubin",
-            slug=DOCVERSE_SLUG,
-            title="An earlier technote",
-            owner="lsst-sqre-testing",
-            published_url=None,
-            deleted=deleted,
+async def submit_docverse_document(
+    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a document modal for the Docverse-annotated template whose
+    repository name the user chooses, with Docverse registration
+    configured.
+    """
+    await submit_view(
+        template=ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / "docverse_document")
         ),
+        github_client=github_client,
+        metadata=make_metadata(
+            template_name="docverse_document", template_type="project"
+        ),
+        modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES,
+        alert_webhook=alert_webhook,
+        docverse=True,
     )
 
 
@@ -1223,29 +1230,39 @@ async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
     deleted: bool,  # noqa: FBT001
     respx_mock: respx.MockRouter,
 ) -> None:
-    """A slug already taken in Docverse, even by a soft-deleted project,
-    stops the creation in preflight: the user hears that the document name
-    is in use in Docverse and that nothing was created, and the submission
-    ends without an error.
+    """A slug the user chose that is already taken in Docverse, even by a
+    soft-deleted project, stops the creation in preflight: the user hears
+    that the document name is in use in Docverse and that nothing was
+    created, and the submission ends without an error.
     """
     github_client = FakeGitHubClient()
     route = respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, project=taken_project(deleted=deleted))
+    mock_docverse_preflight(
+        respx_mock,
+        slug=DOCVERSE_DOCUMENT_SLUG,
+        project=taken_docverse_project(
+            slug=DOCVERSE_DOCUMENT_SLUG, deleted=deleted
+        ),
+    )
 
-    await submit_docverse_technote(github_client)
+    await submit_docverse_document(github_client)
 
     assert github_client.created == []
     # The opening status update, then the report -- and nothing after it.
     assert route.call_count == 2
     report = route.calls[-1].request.content.decode()
-    assert f"`{DOCVERSE_SLUG}` is already in use in Docverse" in report
+    assert (
+        f"`{DOCVERSE_DOCUMENT_SLUG}` is already in use in Docverse" in report
+    )
     assert "`rubin` organization" in report
     assert ("deleted" in report) is deleted
     assert "No project was created" in report
-    assert "A Docverse technote" in report
+    assert "Try again with a different name" in report
+    assert "#dm-square" not in report
+    assert "A Docverse document" in report
     assert "Sorry, something went wrong" not in report
 
 
@@ -1254,9 +1271,10 @@ async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
 async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
     respx_mock: respx.MockRouter,
 ) -> None:
-    """A taken slug is logged as a warning naming the organization, the slug
-    and whether its project is soft-deleted. It is no incident, so there is
-    no operator alert and no abandoned-creation marker.
+    """A taken slug the user chose is logged as a warning naming the
+    organization, the slug and whether its project is soft-deleted. It is no
+    incident, so there is no operator alert and no abandoned-creation
+    marker.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -1265,10 +1283,16 @@ async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
         return_value=httpx.Response(200, text="ok")
     )
     mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, project=taken_project(deleted=True))
+    mock_docverse_preflight(
+        respx_mock,
+        slug=DOCVERSE_DOCUMENT_SLUG,
+        project=taken_docverse_project(
+            slug=DOCVERSE_DOCUMENT_SLUG, deleted=True
+        ),
+    )
 
     with capture_logs() as logs:
-        await submit_docverse_technote(
+        await submit_docverse_document(
             FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
         )
 
@@ -1278,10 +1302,10 @@ async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
     ]
     assert len(events) == 1
     assert events[0]["log_level"] == "warning"
-    assert events[0]["template"] == "technote_docverse"
+    assert events[0]["template"] == "docverse_document"
     assert events[0]["user"] == USER_ID
     assert events[0]["docverse_org"] == "rubin"
-    assert events[0]["docverse_slug"] == DOCVERSE_SLUG
+    assert events[0]["docverse_slug"] == DOCVERSE_DOCUMENT_SLUG
     assert events[0]["docverse_project_deleted"] is True
     assert not [
         entry
@@ -1324,16 +1348,6 @@ async def test_github_project_is_requested_by_the_submitting_user(
     assert gafaelfawr_route.call_count == 1
     body = json.loads(gafaelfawr_route.calls[0].request.content)
     assert body["requested_by"] == f"slack:{USER_ID}"
-
-
-def alert_fields(request: httpx.Request) -> dict[str, str]:
-    """Map the headings of an operator alert's fields to their text."""
-    fields: dict[str, str] = {}
-    for block in json.loads(request.content)["blocks"]:
-        for field in block.get("fields", []):
-            heading, text = field["text"].split("\n", 1)
-            fields[heading.strip("*")] = text
-    return fields
 
 
 async def submit_ltd_document(
@@ -1781,7 +1795,8 @@ async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
     respx_mock: respx.MockRouter,
 ) -> None:
     """The operator gets the abandoned-creation alert, with the serial
-    numbers that were tried, and the marker log records the error.
+    numbers that were tried and why each was skipped, and the marker log
+    records the error.
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testn-001", "testn-002", "testn-003"}
@@ -1799,11 +1814,15 @@ async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
     request = alert_route.calls[-1].request
     fields = alert_fields(request)
     assert fields["Template"] == "technote_rst"
-    assert fields["Serial numbers tried"] == "001, 002, 003"
+    assert fields["Serial numbers tried"] == (
+        "001: GitHub name conflict\n"
+        "002: GitHub name conflict\n"
+        "003: GitHub name conflict"
+    )
     alert = request.content.decode()
     assert "Abandoned" in alert
     assert "NoFreeSerialNumberError" in alert
-    assert "testn-001, testn-002, testn-003" in alert
+    assert "testn-001 (GitHub name conflict)" in alert
     markers = [
         entry
         for entry in logs
@@ -1886,3 +1905,142 @@ async def test_taken_repository_name_logs_a_warning_without_an_alert(
         for entry in logs
         if entry["event"] == "project_creation_abandoned"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_skipped_docverse_slug_alerts_the_operator_and_succeeds(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A technote number skipped because its Docverse slug is taken doesn't
+    stop the creation: the user gets the usual reply for the next number,
+    and the operators get an informational alert about the skipped slug,
+    not an abandoned-creation alert.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, project=taken_docverse_project(deleted=True)
+    )
+    mock_docverse_slug(respx_mock, "testn-002")
+
+    await submit_docverse_technote(
+        github_client, alert_webhook=ALERT_WEBHOOK_URL
+    )
+
+    report = route.calls[-1].request.content.decode()
+    assert "Your new project is ready!" in report
+    assert "https://github.com/lsst-sqre-testing/testn-002" in report
+    assert alert_route.call_count == 1
+    request = alert_route.calls[0].request
+    alert = request.content.decode()
+    assert "skipped serial number 001" in alert
+    assert "soft-deleted project" in alert
+    assert "Abandoned" not in alert
+    assert alert_fields(request)["User"] == USER_ID
+
+
+async def submit_docverse_technote_without_a_free_number(
+    respx_mock: respx.MockRouter, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a Docverse technote modal whose every number tried is taken:
+    ``testn-001`` by a project in Docverse, ``testn-002`` by another
+    creation on GitHub, and ``testn-003`` by a soft-deleted project in
+    Docverse.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testn-002"}
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, project=taken_docverse_project())
+    mock_docverse_slug(respx_mock, "testn-002")
+    mock_docverse_slug(
+        respx_mock,
+        "testn-003",
+        project=taken_docverse_project(slug="testn-003", deleted=True),
+    )
+    await submit_docverse_technote(github_client, alert_webhook=alert_webhook)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_no_free_serial_number_tells_the_user_why_each_was_taken(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """When numbers are skipped for Docverse slugs as well as GitHub names,
+    the user hears, for each name tried, where it was already taken, and
+    that nothing was created.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(NoFreeSerialNumberError):
+        await submit_docverse_technote_without_a_free_number(
+            respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = json.loads(route.calls[-1].request.content)
+    detail = report["blocks"][0]["text"]["text"]
+    assert "free document number" in detail
+    assert "`testn-001`, `testn-002` and `testn-003`" in detail
+    assert (
+        "`testn-001`: a project in the `rubin` organization on Docverse"
+    ) in detail
+    assert (
+        "`testn-002`: a repository in the `lsst-sqre-testing` GitHub "
+        "organization"
+    ) in detail
+    assert (
+        "`testn-003`: a deleted project in the `rubin` organization on "
+        "Docverse"
+    ) in detail
+    assert "No project was created" in detail
+    assert "GitHub already had a repository with each" not in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_no_free_serial_number_alert_says_why_each_was_skipped(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Each number skipped for its Docverse slug gets its own informational
+    alert, and the abandoned-creation alert lists every number tried with
+    why it was skipped.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(NoFreeSerialNumberError):
+        await submit_docverse_technote_without_a_free_number(
+            respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    # One alert for each Docverse skip, then the abandoned creation.
+    assert alert_route.call_count == 3
+    skipped_slugs = [
+        alert_fields(call.request)["Skipped slug"]
+        for call in alert_route.calls[:2]
+    ]
+    assert skipped_slugs == ["testn-001", "testn-003"]
+    request = alert_route.calls[-1].request
+    assert "Abandoned" in request.content.decode()
+    assert alert_fields(request)["Serial numbers tried"] == (
+        "001: Docverse slug taken in rubin\n"
+        "002: GitHub name conflict\n"
+        "003: Docverse slug taken in rubin by a soft-deleted project"
+    )
