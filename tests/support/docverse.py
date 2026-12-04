@@ -13,6 +13,8 @@ __all__ = [
     "DOCVERSE_API_URL",
     "REPERTOIRE_URL",
     "mock_discovery",
+    "organization_json",
+    "organization_summary_json",
     "project_json",
 ]
 
@@ -61,6 +63,60 @@ def mock_discovery(
     )
 
 
+def organization_json(*, org: str) -> dict[str, Any]:
+    """Build the body of a Docverse organization resource.
+
+    Parameters
+    ----------
+    org
+        The organization's slug.
+    """
+    org_url = f"{DOCVERSE_API_URL}/orgs/{org}"
+    timestamp = "2026-12-04T12:00:00Z"
+    return {
+        "self_url": org_url,
+        "dashboard_template_url": f"{org_url}/dashboard-template",
+        "keeper_sync_url": f"{org_url}/keeper-sync",
+        "id": "1w01-nw5r-173e-0r",
+        "slug": org,
+        "title": "Rubin Observatory",
+        "base_domain": "lsst.io",
+        "url_scheme": "subdomain",
+        "root_path_prefix": "/",
+        "slug_rewrite_rules": None,
+        "lifecycle_rules": None,
+        "default_edition_config": None,
+        "edition_autocreation": None,
+        "purgatory_retention": 2592000,
+        "publishing_store": None,
+        "staging_store": None,
+        "cdn_service": None,
+        "dns_service": None,
+        "date_created": timestamp,
+        "date_updated": timestamp,
+    }
+
+
+def organization_summary_json(*, org: str, role: str) -> dict[str, Any]:
+    """Build an entry of Docverse's ``GET /orgs`` listing.
+
+    Parameters
+    ----------
+    org
+        The organization's slug.
+    role
+        The caller's effective role in the organization: ``reader``,
+        ``uploader`` or ``admin``.
+    """
+    return {
+        "self_url": f"{DOCVERSE_API_URL}/orgs/{org}",
+        "id": "1w01-nw5r-173e-0r",
+        "slug": org,
+        "title": f"The {org} organization",
+        "role": role,
+    }
+
+
 def project_json(
     *,
     org: str,
@@ -69,6 +125,7 @@ def project_json(
     owner: str,
     published_url: str | None,
     tracking_mode: str = "git_ref",
+    deleted: bool = False,
 ) -> dict[str, Any]:
     """Build the body of a Docverse project resource.
 
@@ -86,11 +143,15 @@ def project_json(
         The published URL of the project's default edition.
     tracking_mode
         The tracking mode of the project's default edition.
+    deleted
+        Whether the project is soft-deleted. A soft-deleted project has a
+        deletion date and, its editions deleted with it, no default
+        edition.
     """
     project_url = f"{DOCVERSE_API_URL}/orgs/{org}/projects/{slug}"
     edition_url = f"{project_url}/editions/__main"
     timestamp = "2026-12-04T12:00:00Z"
-    return {
+    project: dict[str, Any] = {
         "self_url": project_url,
         "org_url": f"{DOCVERSE_API_URL}/orgs/{org}",
         "editions_url": f"{project_url}/editions",
@@ -121,4 +182,9 @@ def project_json(
         },
         "date_created": timestamp,
         "date_updated": timestamp,
+        "date_deleted": None,
     }
+    if deleted:
+        project["default_edition"] = None
+        project["date_deleted"] = timestamp
+    return project

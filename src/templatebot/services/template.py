@@ -363,6 +363,18 @@ class TemplateService:
             Raised if the template registers its documentation with Docverse,
             which this environment cannot do. Nothing has been created when
             this is raised.
+        DocverseOrganizationUnavailableError
+            Raised if the template's Docverse organization does not exist or
+            templatebot's token cannot reach it. Nothing has been created
+            when this is raised.
+        DocverseAdminRoleMissingError
+            Raised if templatebot lacks the ``admin`` role in the template's
+            Docverse organization. Nothing has been created when this is
+            raised.
+        DocverseSlugTakenError
+            Raised if the new project's slug is already taken in the
+            template's Docverse organization, even by a soft-deleted
+            project. Nothing has been created when this is raised.
         templatebot.storage.gafaelfawrclient.GafaelfawrApiError
             Raised if Gafaelfawr rejects the repository's GitHub project. The
             GitHub repository exists when this is raised.

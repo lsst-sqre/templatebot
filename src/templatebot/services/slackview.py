@@ -37,7 +37,11 @@ from templatebot.storage.slack.variablesmodal import (
 )
 from templatebot.templateannotation import TemplateAnnotationError
 
-from .docsregistration import DocverseNotConfiguredError
+from .docsregistration import (
+    DocverseNotConfiguredError,
+    DocverseOrganizationError,
+    DocverseSlugTakenError,
+)
 from .template import TemplateRenderError, TemplateService
 
 AUTHOR_LIST_URL = (
@@ -91,7 +95,7 @@ class SlackViewService:
         if payload.view["callback_id"] == TEMPLATE_VARIABLES_MODAL_CALLBACK_ID:
             await self._handle_template_render(payload)
 
-    async def _handle_template_render(
+    async def _handle_template_render(  # noqa: C901
         self, payload: SquarebotSlackViewSubmissionValue
     ) -> None:
         """Handle the submission of a template variables modal to create
@@ -203,6 +207,34 @@ class SlackViewService:
                 ),
             )
             raise
+        except DocverseOrganizationError as e:
+            # The annotated Docverse organization doesn't exist, templatebot
+            # can't reach it, or templatebot isn't an admin of it. Preflight
+            # found it before anything was created, and only an operator can
+            # fix it: the alert carries the error, which names the
+            # organization and, for a missing role, the admin role.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_docverse_org_error_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
+                ),
+            )
+            raise
+        except DocverseSlugTakenError as e:
+            # The document's name is taken in Docverse, which preflight found
+            # before anything was created. Nothing is broken, so like an
+            # unknown author ID this is a warning and a message for the user,
+            # not an incident.
+            await self._report_docverse_slug_taken(
+                error=e,
+                metadata=private_metadata,
+                modal_values=modal_values,
+                user_id=payload.user.id,
+            )
         except Exception as e:
             await self._report_abandoned_creation(
                 error=e,
@@ -525,18 +557,151 @@ class SlackViewService:
         Neither the user nor the template is at fault: templatebot's own
         setup is missing, which only operators can fix.
         """
-        noun = "file" if metadata.type == "file" else "project"
-        text = (
-            f"The `{metadata.template_name}` template publishes its "
-            "documentation with Docverse, but Docverse registration isn't "
-            "configured for templatebot here."
+        return self._format_setup_problem_message(
+            text=(
+                f"The `{metadata.template_name}` template publishes its "
+                "documentation with Docverse, but Docverse registration "
+                "isn't configured for templatebot here."
+            ),
+            metadata=metadata,
+            modal_values=modal_values,
         )
+
+    def _format_docverse_org_error_message(
+        self,
+        *,
+        error: DocverseOrganizationError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a Docverse organization that
+        templatebot cannot create projects in.
+
+        Whether the organization is missing, unreachable, or templatebot
+        lacks the admin role, the user hears the same thing: it is a setup
+        problem that only operators can fix. The operator alert carries the
+        details.
+        """
+        return self._format_setup_problem_message(
+            text=(
+                f"The `{metadata.template_name}` template publishes its "
+                f"documentation in the `{error.org}` organization on "
+                "Docverse, but templatebot can't create projects there."
+            ),
+            metadata=metadata,
+            modal_values=modal_values,
+        )
+
+    def _format_setup_problem_message(
+        self,
+        *,
+        text: str,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a failure in templatebot's own
+        setup, found before anything was created.
+
+        Parameters
+        ----------
+        text
+            What went wrong, in plain terms. It is the message's text and
+            the start of its detail.
+        metadata
+            The modal's private metadata.
+        modal_values
+            The values the user submitted, handed back for a retry once the
+            setup is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
         detail = (
             f"{text}\n\nNo {noun} was created. This is a setup problem for "
             "the templatebot operators, not something you can fix. "
             f"{self._operator_follow_up()}"
             "\n\nHere are the values you submitted, so you can paste them "
             "back in once it's fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    async def _report_docverse_slug_taken(
+        self,
+        *,
+        error: DocverseSlugTakenError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+        user_id: str,
+    ) -> None:
+        """Tell the user their document's name is already in use in
+        Docverse.
+
+        Nothing is broken, so this is logged as a warning, without an
+        operator alert.
+
+        Parameters
+        ----------
+        error
+            The preflight failure, carrying the organization and slug.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        modal_values
+            The values the user submitted, echoed back so they can be pasted
+            into a retry.
+        user_id
+            The Slack ID of the user whose submission was stopped.
+        """
+        self._logger.warning(
+            "docverse_slug_taken",
+            template=metadata.template_name,
+            template_type=metadata.type,
+            channel=metadata.trigger_channel_id,
+            message_ts=metadata.trigger_message_ts,
+            user=user_id,
+            docverse_org=error.org,
+            docverse_slug=error.slug,
+            docverse_project_deleted=error.deleted,
+        )
+        text, blocks = self._format_docverse_slug_taken_message(
+            error=error, metadata=metadata, modal_values=modal_values
+        )
+        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _format_docverse_slug_taken_message(
+        self,
+        *,
+        error: DocverseSlugTakenError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a document name that is already in
+        use in Docverse.
+
+        A soft-deleted project still holds its name, which would puzzle a
+        user who can't find it, so the message explains that case.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The document name `{error.slug}` is already in use in Docverse."
+        )
+        if error.deleted:
+            holder = (
+                f"A project named `{error.slug}` in the `{error.org}` "
+                "organization was deleted, but Docverse never reuses a "
+                "project's name."
+            )
+        else:
+            holder = (
+                f"There is already a project named `{error.slug}` in the "
+                f"`{error.org}` organization."
+            )
+        detail = (
+            f"{text}\n\n{holder} No {noun} was created. If you chose this "
+            "name, try again with a different one; otherwise, please report "
+            "it in #dm-square.\n\nHere are the values you submitted, so you "
+            "can paste them back in when you try again:"
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),

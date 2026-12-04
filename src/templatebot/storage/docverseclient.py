@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
-from docverse.models import Project, ProjectCreate
-from httpx import AsyncClient, Response
-from pydantic import SecretStr
+from docverse.models import (
+    Organization,
+    OrganizationSummary,
+    OrgRole,
+    Project,
+    ProjectCreate,
+)
+from httpx import AsyncClient, HTTPStatusError, Response, codes
+from pydantic import SecretStr, TypeAdapter
 from rubin.repertoire import DiscoveryClient
 from structlog.stdlib import BoundLogger
 
+from .retry import retry_async
 from .safirerror import parse_safir_error
 
 __all__ = ["DocverseApiError", "DocverseClient", "DocverseNotDiscoveredError"]
+
+_ORGANIZATION_LISTING = TypeAdapter(list[OrganizationSummary])
+"""Validator for Docverse's listing of the caller's organizations."""
 
 
 class DocverseNotDiscoveredError(Exception):
@@ -146,6 +156,121 @@ class DocverseClient:
             raise DocverseNotDiscoveredError
         return url.rstrip("/")
 
+    async def get_organization(self, org: str) -> Organization:
+        """Get an organization.
+
+        Parameters
+        ----------
+        org
+            The slug of the organization.
+
+        Returns
+        -------
+        docverse.models.Organization
+            The organization.
+
+        Raises
+        ------
+        DocverseApiError
+            Raised if Docverse rejects the request, including a 404 when the
+            organization does not exist and a 403 when templatebot has no
+            role in it, or if it still fails with a server error after the
+            retries are exhausted.
+        DocverseNotDiscoveredError
+            Raised if service discovery has no Docverse API.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        rubin.repertoire.RepertoireError
+            Raised if service discovery could not be consulted.
+        """
+        url = f"{await self.get_api_url()}/orgs/{org}"
+        response = await self._get(url)
+        return Organization.model_validate(response.json())
+
+    async def get_org_role(self, org: str) -> OrgRole | None:
+        """Get templatebot's effective role in an organization.
+
+        Docverse lists the organizations the caller has an effective role in,
+        through a direct or a group membership, each with that role. A
+        Docverse superadmin is listed with the ``admin`` role in every
+        organization.
+
+        Parameters
+        ----------
+        org
+            The slug of the organization.
+
+        Returns
+        -------
+        docverse.models.OrgRole or None
+            Templatebot's role in the organization, or `None` if it has no
+            role there (or the organization does not exist).
+
+        Raises
+        ------
+        DocverseApiError
+            Raised if Docverse rejects the request, or if it still fails
+            with a server error after the retries are exhausted.
+        DocverseNotDiscoveredError
+            Raised if service discovery has no Docverse API.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        rubin.repertoire.RepertoireError
+            Raised if service discovery could not be consulted.
+        """
+        url = f"{await self.get_api_url()}/orgs"
+        response = await self._get(url)
+        summaries = _ORGANIZATION_LISTING.validate_python(response.json())
+        for summary in summaries:
+            if summary.slug == org:
+                return summary.role
+        return None
+
+    async def get_project(self, *, org: str, slug: str) -> Project | None:
+        """Get a project, including a soft-deleted one.
+
+        Docverse never reuses the slug of a soft-deleted project, so the
+        request asks for soft-deleted projects too: a project that is
+        returned, deleted or not, means its slug is taken.
+
+        Parameters
+        ----------
+        org
+            The slug of the organization.
+        slug
+            The slug of the project.
+
+        Returns
+        -------
+        docverse.models.Project or None
+            The project, whose ``date_deleted`` is set if it is soft-deleted,
+            or `None` if the organization has no project with this slug.
+
+        Raises
+        ------
+        DocverseApiError
+            Raised if Docverse rejects the request with anything but a 404,
+            or if it still fails with a server error after the retries are
+            exhausted.
+        DocverseNotDiscoveredError
+            Raised if service discovery has no Docverse API.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        rubin.repertoire.RepertoireError
+            Raised if service discovery could not be consulted.
+        """
+        url = f"{await self.get_api_url()}/orgs/{org}/projects/{slug}"
+        try:
+            response = await self._get(url, params={"include_deleted": "true"})
+        except DocverseApiError as e:
+            if e.status_code == codes.NOT_FOUND:
+                return None
+            raise
+        return Project.model_validate(response.json())
+
     async def create_project(
         self, *, org: str, project: ProjectCreate
     ) -> Project:
@@ -190,6 +315,53 @@ class DocverseClient:
         if not response.is_success:
             raise DocverseApiError.from_response(response)
         return Project.model_validate(response.json())
+
+    async def _get(
+        self, url: str, *, params: dict[str, str] | None = None
+    ) -> Response:
+        """Send an authenticated GET request, retrying transient failures.
+
+        A GET is safe to repeat, so server errors and transport errors are
+        retried with `~templatebot.storage.retry.retry_async`.
+
+        Parameters
+        ----------
+        url
+            The URL to get.
+        params
+            The query parameters of the request, if any.
+
+        Returns
+        -------
+        httpx.Response
+            The successful response.
+
+        Raises
+        ------
+        DocverseApiError
+            Raised if Docverse rejects the request, or if it still fails
+            with a server error after the retries are exhausted.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        """
+
+        async def send() -> Response:
+            r = await self._http_client.get(
+                url, params=params, headers=self._auth_headers
+            )
+            r.raise_for_status()
+            return r
+
+        try:
+            return await retry_async(
+                send,
+                logger=self._logger.bind(
+                    docverse_method="GET", docverse_url=url
+                ),
+            )
+        except HTTPStatusError as e:
+            raise DocverseApiError.from_response(e.response) from e
 
     @property
     def _auth_headers(self) -> dict[str, str]:
