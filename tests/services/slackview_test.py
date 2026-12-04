@@ -17,6 +17,10 @@ from structlog.testing import capture_logs
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.constants import TEMPLATE_VARIABLES_MODAL_CALLBACK_ID
+from templatebot.services.creationprogress import (
+    CreationStep,
+    ProjectCreationError,
+)
 from templatebot.services.docsregistration import (
     DocverseAdminRoleMissingError,
     DocverseNotConfiguredError,
@@ -25,6 +29,7 @@ from templatebot.services.docsregistration import (
 from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorServiceError
+from templatebot.storage.docverseclient import DocverseApiError
 from templatebot.storage.repo import RepoManager
 from templatebot.storage.slack import SlackWebApiClient
 from templatebot.storage.slack.variablesmodal import (
@@ -35,18 +40,24 @@ from tests.services.template_test import (
     CHANNEL_ID,
     CHAT_UPDATE_URL,
     DOCVERSE_MODAL_VALUES,
+    DOCVERSE_PUBLISHED_URL,
+    DOCVERSE_REPO_URL,
     DOCVERSE_SLUG,
+    GAFAELFAWR_USERNAME,
+    LTD_MODAL_VALUES,
+    LTD_REPO_URL,
     MESSAGE_TS,
     OK,
     TEMPLATES_DIR,
     FakeGitClone,
     FakeGitHubClient,
     FakeRenderer,
-    docverse_error,
     make_service,
     mock_docverse,
     mock_docverse_preflight,
     mock_gafaelfawr,
+    mock_ltd_keeper,
+    safir_error,
 )
 from tests.support.docverse import project_json
 
@@ -1020,14 +1031,16 @@ async def test_docverse_not_configured_tells_the_user_nothing_was_created(
 
 
 @pytest.fixture
-def _stub_render_and_push(monkeypatch: pytest.MonkeyPatch) -> None:
+def git_clone(monkeypatch: pytest.MonkeyPatch) -> FakeGitClone:
     """Replace cookiecutter and git with the template service tests' fakes,
     so a project template from the test data can be created end to end.
+
+    Returns the git fake, so a test can make the push fail.
     """
     monkeypatch.setattr(TemplateService, "_render_template", FakeRenderer())
-    monkeypatch.setattr(
-        "templatebot.services.template.GitClone", FakeGitClone()
-    )
+    fake = FakeGitClone()
+    monkeypatch.setattr("templatebot.services.template.GitClone", fake)
+    return fake
 
 
 async def submit_docverse_technote(
@@ -1052,7 +1065,7 @@ async def submit_docverse_technote(
 
 SETUP_PROBLEM_CASES = [
     pytest.param(
-        {"organization": docverse_error(404, "not_found")},
+        {"organization": safir_error(404, "not_found")},
         DocverseOrganizationUnavailableError,
         id="org-missing",
     ),
@@ -1063,7 +1076,7 @@ SETUP_PROBLEM_CASES = [
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 @pytest.mark.parametrize(("preflight", "error"), SETUP_PROBLEM_CASES)
 async def test_docverse_org_setup_problem_is_not_the_users_to_fix(
     preflight: dict[str, Any],
@@ -1104,7 +1117,7 @@ async def test_docverse_org_setup_problem_is_not_the_users_to_fix(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_unavailable_docverse_org_alerts_the_operator(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1119,7 +1132,7 @@ async def test_unavailable_docverse_org_alerts_the_operator(
     )
     mock_docverse(respx_mock)
     mock_docverse_preflight(
-        respx_mock, organization=docverse_error(404, "not_found")
+        respx_mock, organization=safir_error(404, "not_found")
     )
 
     with (
@@ -1148,7 +1161,7 @@ async def test_unavailable_docverse_org_alerts_the_operator(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_docverse_role_without_admin_alert_names_the_missing_role(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1194,7 +1207,7 @@ def taken_project(*, deleted: bool) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 @pytest.mark.parametrize(
     "deleted", [False, True], ids=["live", "soft-deleted"]
 )
@@ -1229,7 +1242,7 @@ async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1303,3 +1316,378 @@ async def test_github_project_is_requested_by_the_submitting_user(
     assert gafaelfawr_route.call_count == 1
     body = json.loads(gafaelfawr_route.calls[0].request.content)
     assert body["requested_by"] == f"slack:{USER_ID}"
+
+
+def alert_fields(request: httpx.Request) -> dict[str, str]:
+    """Map the headings of an operator alert's fields to their text."""
+    fields: dict[str, str] = {}
+    for block in json.loads(request.content)["blocks"]:
+        for field in block.get("fields", []):
+            heading, text = field["text"].split("\n", 1)
+            fields[heading.strip("*")] = text
+    return fields
+
+
+async def submit_ltd_document(
+    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a document modal for the LTD-annotated template."""
+    await submit_project(
+        "ltd_annotated",
+        github_client=github_client,
+        modal_values=LTD_MODAL_VALUES,
+        alert_webhook=alert_webhook,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_gafaelfawr_failure_tells_the_user_what_already_exists(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A Gafaelfawr project template that doesn't exist fails the creation
+    once the repository exists. The user hears which step failed and that
+    the repository already exists -- never that nothing was created -- and
+    that operators know.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            github_client, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "technote_docverse" in report
+    assert CreationStep.provision_gafaelfawr_project.description in report
+    assert DOCVERSE_REPO_URL in report
+    assert "operators have been notified" in report
+    assert "Nothing was created" not in report
+    assert "No project was created" not in report
+    # The submitted modal values, dumped in case the user is asked to retry.
+    assert "A Docverse technote" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_partial_creation_without_a_webhook_asks_for_a_report(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """With no alert webhook nobody has been notified of what was left
+    behind, so the message asks the user to report it instead.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(FakeGitHubClient())
+
+    report = route.calls[-1].request.content.decode()
+    assert DOCVERSE_REPO_URL in report
+    assert "operators have been notified" not in report
+    assert "#dm-square" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_gafaelfawr_failure_alert_names_the_step_and_error_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator alert names the failed Gafaelfawr step, the repository
+    that already exists, and Gafaelfawr's error type alongside the
+    exception.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(
+        respx_mock, response=safir_error(409, "github_project_overlap")
+    )
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 1
+    request = alert_route.calls[-1].request
+    fields = alert_fields(request)
+    assert fields["Template"] == "technote_docverse"
+    assert fields["User"] == USER_ID
+    assert fields["Failed step"] == (
+        CreationStep.provision_gafaelfawr_project.description
+    )
+    assert fields["Repository"] == DOCVERSE_REPO_URL
+    assert fields["Gafaelfawr error type"] == "github_project_overlap"
+    assert "Gafaelfawr GitHub project" not in fields
+    alert = request.content.decode()
+    assert "Abandoned" in alert
+    assert "GafaelfawrApiError" in alert
+    assert "nothing was created" not in alert.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_docverse_failure_reports_the_gafaelfawr_project(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A Docverse project that can't be created leaves the repository and
+    the Gafaelfawr GitHub project behind, and the user hears about both.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock, response=safir_error(409, "conflict"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(FakeGitHubClient())
+
+    report = route.calls[-1].request.content.decode()
+    assert CreationStep.create_docverse_project.description in report
+    assert DOCVERSE_REPO_URL in report
+    assert "42" in report
+    assert GAFAELFAWR_USERNAME in report
+    assert "No project was created" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_docverse_failure_alert_shows_the_docverse_error_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator alert for a failed Docverse project names the Docverse
+    step, the Gafaelfawr GitHub project already created, and Docverse's
+    error type.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock, response=safir_error(409, "conflict"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    request = alert_route.calls[-1].request
+    fields = alert_fields(request)
+    assert fields["Failed step"] == (
+        CreationStep.create_docverse_project.description
+    )
+    assert fields["Repository"] == DOCVERSE_REPO_URL
+    assert "42" in fields["Gafaelfawr GitHub project"]
+    assert GAFAELFAWR_USERNAME in fields["Gafaelfawr GitHub project"]
+    assert "Docverse project" not in fields
+    assert fields["Docverse error type"] == "conflict"
+    assert "DocverseApiError" in request.content.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_failed_docverse_push_reports_every_created_resource(
+    respx_mock: respx.MockRouter,
+    git_clone: FakeGitClone,
+) -> None:
+    """A push that fails after Docverse registration reports the repository,
+    the Gafaelfawr GitHub project and the Docverse project, both to the user
+    and in the operator alert.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    git_clone.push_error = RuntimeError("push failed")
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    report = route.calls[-1].request.content.decode()
+    assert CreationStep.push.description in report
+    assert DOCVERSE_REPO_URL in report
+    assert GAFAELFAWR_USERNAME in report
+    assert f"`{DOCVERSE_SLUG}` in the `rubin` organization" in report
+    assert DOCVERSE_PUBLISHED_URL in report
+    fields = alert_fields(alert_route.calls[-1].request)
+    assert fields["Failed step"] == CreationStep.push.description
+    assert fields["Repository"] == DOCVERSE_REPO_URL
+    assert GAFAELFAWR_USERNAME in fields["Gafaelfawr GitHub project"]
+    assert DOCVERSE_SLUG in fields["Docverse project"]
+    assert "rubin" in fields["Docverse project"]
+    assert DOCVERSE_PUBLISHED_URL in fields["Docverse project"]
+    assert "Gafaelfawr error type" not in fields
+    assert "Docverse error type" not in fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_failed_ltd_push_reports_the_ltd_product(
+    respx_mock: respx.MockRouter,
+    git_clone: FakeGitClone,
+) -> None:
+    """A push that fails after LTD Keeper registration reports the
+    repository and the LTD Keeper product, both to the user and in the
+    operator alert.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_ltd_keeper(respx_mock, slug="testdoc")
+    git_clone.push_error = RuntimeError("push failed")
+
+    with pytest.raises(ProjectCreationError):
+        await submit_ltd_document(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    report = route.calls[-1].request.content.decode()
+    assert CreationStep.push.description in report
+    assert LTD_REPO_URL in report
+    assert "LSST the Docs product" in report
+    assert "`testdoc`" in report
+    assert "No project was created" not in report
+    fields = alert_fields(alert_route.calls[-1].request)
+    assert fields["Failed step"] == CreationStep.push.description
+    assert fields["Repository"] == LTD_REPO_URL
+    assert fields["LSST the Docs product"] == "`testdoc`"
+    assert "Gafaelfawr GitHub project" not in fields
+    assert "Docverse project" not in fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_partial_creation_is_logged_with_the_step_and_resources(
+    respx_mock: respx.MockRouter,
+    git_clone: FakeGitClone,
+) -> None:
+    """The abandoned-creation marker of a failure after the repository
+    exists carries the failed step and every created resource, with the
+    step's own error as the error.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    git_clone.push_error = RuntimeError("push failed")
+
+    with capture_logs() as logs, pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(FakeGitHubClient())
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    marker = markers[0]
+    assert marker["log_level"] == "error"
+    assert marker["template"] == "technote_docverse"
+    assert marker["user"] == USER_ID
+    assert marker["failed_step"] == "push"
+    assert marker["error_type"] == "RuntimeError"
+    assert marker["error"] == "push failed"
+    assert marker["github_repo_url"] == DOCVERSE_REPO_URL
+    assert marker["gafaelfawr_project_id"] == 42
+    assert marker["gafaelfawr_username"] == GAFAELFAWR_USERNAME
+    assert marker["docverse_org"] == "rubin"
+    assert marker["docverse_slug"] == DOCVERSE_SLUG
+    assert marker["docverse_published_url"] == DOCVERSE_PUBLISHED_URL
+    assert "ltd_product_slug" not in marker
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_partial_creation_log_carries_the_service_error_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A Gafaelfawr failure's marker log carries Gafaelfawr's error type
+    alongside the failed step and the repository.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(
+        respx_mock, response=safir_error(409, "github_project_overlap")
+    )
+
+    with capture_logs() as logs, pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(FakeGitHubClient())
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["failed_step"] == "provision_gafaelfawr_project"
+    assert markers[0]["error_type"] == "GafaelfawrApiError"
+    assert markers[0]["gafaelfawr_error_type"] == "github_project_overlap"
+    assert markers[0]["github_repo_url"] == DOCVERSE_REPO_URL
+    assert "gafaelfawr_project_id" not in markers[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_preflight_failure_still_says_nothing_was_created(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A Docverse outage in preflight is no partial creation: the user still
+    hears that nothing was created, and neither the alert nor the marker
+    log names a failed step.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, organization=httpx.Response(503))
+
+    with capture_logs() as logs, pytest.raises(DocverseApiError):
+        await submit_docverse_technote(
+            github_client, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert github_client.created == []
+    report = route.calls[-1].request.content.decode()
+    assert "Nothing was created" in report
+    assert "Failed step" not in alert_fields(alert_route.calls[-1].request)
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "DocverseApiError"
+    assert "failed_step" not in markers[0]

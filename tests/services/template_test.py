@@ -23,6 +23,11 @@ from rubin.repertoire import DiscoveryClient
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
+from templatebot.services.creationprogress import (
+    CreatedResources,
+    CreationStep,
+    ProjectCreationError,
+)
 from templatebot.services.docsregistration import (
     DocverseAdminRoleMissingError,
     DocverseNotConfiguredError,
@@ -101,6 +106,11 @@ GAFAELFAWR_PROVISION_URL = (
 )
 """Where the ``technote_docverse`` annotation's Gafaelfawr GitHub project
 template provisions projects.
+"""
+
+GAFAELFAWR_USERNAME = f"bot-gh-lsst-sqre-testing-{DOCVERSE_SLUG}"
+"""The bot username of the Gafaelfawr GitHub project `mock_gafaelfawr`
+provisions for the ``technote_docverse`` repository.
 """
 
 GITHUB_REPO_ID = 1296269
@@ -473,8 +483,10 @@ class DocversePreflightRoutes:
     """
 
 
-def docverse_error(status_code: int, error_type: str) -> httpx.Response:
-    """Build a Docverse error response in the Safir format."""
+def safir_error(status_code: int, error_type: str) -> httpx.Response:
+    """Build an error response in the Safir format of Docverse and
+    Gafaelfawr.
+    """
     return httpx.Response(
         status_code,
         json={"detail": [{"msg": f"Error {error_type}", "type": error_type}]},
@@ -539,7 +551,7 @@ def mock_docverse_preflight(
         record("get_docverse_project")
         if project is not None:
             return project
-        return docverse_error(404, "not_found")
+        return safir_error(404, "not_found")
 
     return DocversePreflightRoutes(
         organization=respx_mock.get(DOCVERSE_ORG_URL).mock(
@@ -835,16 +847,17 @@ async def test_create_file_from_template_survives_failed_update(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["github", "render", "push"])
+@pytest.mark.usefixtures("git_clone")
+@pytest.mark.parametrize("failure", ["github", "render"])
 async def test_real_failures_still_propagate(
     failure: str,
     respx_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
-    git_clone: FakeGitClone,
     renderer: FakeRenderer,
 ) -> None:
     """Only cosmetic Slack updates are swallowed: the steps that do the real
-    work still fail the job.
+    work still fail the job. A failure before the repository exists
+    propagates as it is, since nothing was created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -853,13 +866,38 @@ async def test_real_failures_still_propagate(
     error = RuntimeError(f"{failure} failed")
     if failure == "github":
         github_client.error = error
-    elif failure == "render":
-        renderer.error = error
     else:
-        git_clone.push_error = error
+        renderer.error = error
 
     with pytest.raises(RuntimeError, match=f"{failure} failed"):
         await create_project(github_client=github_client, modal_values=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_failed_push_without_docs_reports_the_repository(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A template with no documentation registration has only its
+    repository to lose when the push fails: the creation error names the
+    push step and the repository, chaining the push's error.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    git_clone.push_error = RuntimeError("push failed")
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(github_client=github_client, modal_values=None)
+
+    assert exc_info.value.step == CreationStep.push
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url="https://github.com/lsst-sqre/testapp"
+    )
+    assert exc_info.value.cause is git_clone.push_error
+    assert exc_info.value.__cause__ is git_clone.push_error
 
 
 @pytest.mark.asyncio
@@ -1635,6 +1673,44 @@ async def test_failed_homepage_update_does_not_fail_the_creation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_unexpected_homepage_failure_reports_every_created_resource(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """Only GitHub's own errors make the homepage update cosmetic. Anything
+    else is a creation error naming the homepage step and everything the
+    Docverse registration created, and nothing is pushed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    github_client.patch_error = RuntimeError("homepage exploded")
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.step == CreationStep.update_homepage
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL,
+        gafaelfawr_project_id=42,
+        gafaelfawr_username=GAFAELFAWR_USERNAME,
+        docverse_org="rubin",
+        docverse_slug=DOCVERSE_SLUG,
+        docverse_published_url=DOCVERSE_PUBLISHED_URL,
+    )
+    assert exc_info.value.cause is github_client.patch_error
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
 async def test_docverse_project_and_homepage_are_logged(
     respx_mock: respx.MockRouter,
@@ -1743,11 +1819,9 @@ async def test_docverse_missing_from_discovery_fails_preflight(
 @pytest.mark.parametrize(
     "response",
     [
-        pytest.param(docverse_error(404, "not_found"), id="404-missing"),
-        pytest.param(
-            docverse_error(403, "permission_denied"), id="403-no-role"
-        ),
-        pytest.param(docverse_error(401, "invalid_token"), id="401-bad-token"),
+        pytest.param(safir_error(404, "not_found"), id="404-missing"),
+        pytest.param(safir_error(403, "permission_denied"), id="403-no-role"),
+        pytest.param(safir_error(401, "invalid_token"), id="401-bad-token"),
     ],
 )
 async def test_unavailable_docverse_org_fails_preflight(
@@ -1936,7 +2010,8 @@ async def test_docverse_slug_conflict_propagates_after_the_repository(
 ) -> None:
     """A 409 from Docverse is a typed error: it propagates after a single
     request, without a retry, and nothing is pushed to the repository that
-    already exists.
+    already exists. The creation error names the Docverse step, with the
+    repository and the Gafaelfawr project already created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -1953,7 +2028,7 @@ async def test_docverse_slug_conflict_propagates_after_the_repository(
         ),
     )
 
-    with pytest.raises(DocverseApiError) as exc_info:
+    with pytest.raises(ProjectCreationError) as exc_info:
         await create_project(
             template="technote_docverse",
             github_client=github_client,
@@ -1961,12 +2036,133 @@ async def test_docverse_slug_conflict_propagates_after_the_repository(
             docverse=True,
         )
 
-    assert exc_info.value.status_code == 409
-    assert exc_info.value.error_type == "conflict"
+    assert exc_info.value.step == CreationStep.create_docverse_project
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL,
+        gafaelfawr_project_id=42,
+        gafaelfawr_username=GAFAELFAWR_USERNAME,
+    )
+    cause = exc_info.value.cause
+    assert isinstance(cause, DocverseApiError)
+    assert cause.status_code == 409
+    assert cause.error_type == "conflict"
     assert docverse_route.call_count == 1
     assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
     assert github_client.patched == []
     assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_failed_docverse_push_reports_every_created_resource(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A push that fails after Docverse registration leaves the repository,
+    the Gafaelfawr GitHub project and the Docverse project behind, and the
+    creation error names the push step and all three.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    git_clone.push_error = RuntimeError("push failed")
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.step == CreationStep.push
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL,
+        gafaelfawr_project_id=42,
+        gafaelfawr_username=GAFAELFAWR_USERNAME,
+        docverse_org="rubin",
+        docverse_slug=DOCVERSE_SLUG,
+        docverse_published_url=DOCVERSE_PUBLISHED_URL,
+    )
+    assert exc_info.value.cause is git_clone.push_error
+
+
+LTD_MODAL_VALUES = {
+    "name": "testdoc",
+    "title": "A test document",
+    "github_org": "lsst-sqre",
+}
+"""Modal values for the ``ltd_annotated`` template."""
+
+LTD_REPO_URL = "https://github.com/lsst-sqre/testdoc"
+"""The repository ``ltd_annotated`` creates from `LTD_MODAL_VALUES`."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_failed_ltd_registration_reports_the_repository(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """An LTD Keeper registration that fails once the repository exists is
+    a creation error naming the LTD Keeper step and the repository, and
+    nothing is pushed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug="testdoc")
+    respx_mock.post("https://keeper.lsst.codes/products/").mock(
+        return_value=httpx.Response(500)
+    )
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="ltd_annotated",
+            github_client=github_client,
+            modal_values=LTD_MODAL_VALUES,
+        )
+
+    assert exc_info.value.step == CreationStep.register_ltd_product
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=LTD_REPO_URL
+    )
+    assert isinstance(exc_info.value.cause, httpx.HTTPStatusError)
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_failed_ltd_push_reports_the_ltd_product(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A push that fails after LTD Keeper registration leaves the
+    repository and the LTD Keeper product behind, and the creation error
+    names the push step and both.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug="testdoc")
+    git_clone.push_error = RuntimeError("push failed")
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="ltd_annotated",
+            github_client=github_client,
+            modal_values=LTD_MODAL_VALUES,
+        )
+
+    assert exc_info.value.step == CreationStep.push
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=LTD_REPO_URL, ltd_product_slug="testdoc"
+    )
+    assert exc_info.value.cause is git_clone.push_error
 
 
 @pytest.mark.asyncio
@@ -2107,7 +2303,9 @@ async def test_github_project_for_another_repository_abandons_creation(
 ) -> None:
     """A Gafaelfawr GitHub project bound to a different repository or owner
     ID than the repository GitHub created would never accept its uploads,
-    so the creation is abandoned before any Docverse request.
+    so the creation is abandoned before any Docverse request. The creation
+    error names the repository-ID check, with the repository and the
+    Gafaelfawr project already created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -2119,7 +2317,7 @@ async def test_github_project_for_another_repository_abandons_creation(
         repository_owner_id=repository_owner_id,
     )
 
-    with pytest.raises(GitHubProjectMismatchError) as exc_info:
+    with pytest.raises(ProjectCreationError) as exc_info:
         await create_project(
             template="technote_docverse",
             github_client=github_client,
@@ -2127,11 +2325,19 @@ async def test_github_project_for_another_repository_abandons_creation(
             docverse=True,
         )
 
-    assert exc_info.value.project.repository_id == repository_id
-    assert exc_info.value.project.repository_owner_id == repository_owner_id
-    assert exc_info.value.repository.id == GITHUB_REPO_ID
-    assert exc_info.value.repository.owner_id == GITHUB_OWNER_ID
-    assert str(repository_id) in str(exc_info.value)
+    assert exc_info.value.step == CreationStep.check_github_project
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL,
+        gafaelfawr_project_id=42,
+        gafaelfawr_username=GAFAELFAWR_USERNAME,
+    )
+    cause = exc_info.value.cause
+    assert isinstance(cause, GitHubProjectMismatchError)
+    assert cause.project.repository_id == repository_id
+    assert cause.project.repository_owner_id == repository_owner_id
+    assert cause.repository.id == GITHUB_REPO_ID
+    assert cause.repository.owner_id == GITHUB_OWNER_ID
+    assert str(repository_id) in str(cause)
     assert docverse_route.call_count == 0
     assert github_client.patched == []
     assert git_clone.pushes == []
@@ -2146,7 +2352,8 @@ async def test_gafaelfawr_rejection_stops_before_docverse(
 ) -> None:
     """A GitHub project Gafaelfawr refuses is a typed error carrying its
     error type, raised after the repository exists but before any Docverse
-    request.
+    request. The creation error names the Gafaelfawr step and the
+    repository as the only thing created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -2167,7 +2374,7 @@ async def test_gafaelfawr_rejection_stops_before_docverse(
         ),
     )
 
-    with pytest.raises(GafaelfawrApiError) as exc_info:
+    with pytest.raises(ProjectCreationError) as exc_info:
         await create_project(
             template="technote_docverse",
             github_client=github_client,
@@ -2175,8 +2382,15 @@ async def test_gafaelfawr_rejection_stops_before_docverse(
             docverse=True,
         )
 
-    assert exc_info.value.status_code == 409
-    assert exc_info.value.error_type == "template_disabled"
+    assert exc_info.value.step == CreationStep.provision_gafaelfawr_project
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL
+    )
+    cause = exc_info.value.cause
+    assert exc_info.value.__cause__ is cause
+    assert isinstance(cause, GafaelfawrApiError)
+    assert cause.status_code == 409
+    assert cause.error_type == "template_disabled"
     assert gafaelfawr_route.call_count == 1
     assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
     assert docverse_route.call_count == 0
