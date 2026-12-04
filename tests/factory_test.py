@@ -13,6 +13,7 @@ from rubin.repertoire import DiscoveryClient
 from templatebot.config import config
 from templatebot.factory import Factory, ProcessContext
 from templatebot.storage.docverseclient import DocverseClient
+from templatebot.storage.gafaelfawrclient import GafaelfawrClient
 from tests.support.docverse import REPERTOIRE_URL
 
 
@@ -137,8 +138,8 @@ async def test_no_docverse_client_without_token_and_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Docverse registration needs both the Gafaelfawr token and service
-    discovery. Without either, the template service has no Docverse client
-    and Docverse-annotated templates fail in preflight.
+    discovery. Without either, the template service has no Docverse or
+    Gafaelfawr client and Docverse-annotated templates fail in preflight.
     """
     if base_url is None:
         monkeypatch.delenv("REPERTOIRE_BASE_URL", raising=False)
@@ -156,7 +157,10 @@ async def test_no_docverse_client_without_token_and_discovery(
             process_context=context,
         )
         assert factory.create_docverse_client() is None
-        assert factory.create_template_service()._docverse_client is None
+        assert factory.create_gafaelfawr_client() is None
+        service = factory.create_template_service()
+        assert service._docverse_client is None
+        assert service._gafaelfawr_client is None
     finally:
         await context.aclose()
 
@@ -174,7 +178,9 @@ async def test_docverse_client_with_token_and_discovery(
             process_context=context,
         )
         assert isinstance(factory.create_docverse_client(), DocverseClient)
+        assert isinstance(factory.create_gafaelfawr_client(), GafaelfawrClient)
         service = factory.create_template_service()
         assert isinstance(service._docverse_client, DocverseClient)
+        assert isinstance(service._gafaelfawr_client, GafaelfawrClient)
     finally:
         await context.aclose()

@@ -131,6 +131,7 @@ class SlackViewService:
                     modal_values=modal_values,
                     trigger_message_ts=private_metadata.trigger_message_ts,
                     trigger_channel_id=private_metadata.trigger_channel_id,
+                    user_id=payload.user.id,
                 )
         except AuthorNotFoundError as e:
             # A typo, or an author who is not in lsst-texmf yet. The

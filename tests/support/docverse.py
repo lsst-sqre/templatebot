@@ -7,6 +7,8 @@ from typing import Any
 import respx
 from rubin.repertoire import register_mock_discovery
 
+from .gafaelfawr import GAFAELFAWR_API_URL, GAFAELFAWR_URL
+
 __all__ = [
     "DOCVERSE_API_URL",
     "REPERTOIRE_URL",
@@ -22,7 +24,10 @@ DOCVERSE_API_URL = "https://roundtable.example.org/docverse/api"
 
 
 def mock_discovery(
-    respx_mock: respx.MockRouter, *, docverse: bool = True
+    respx_mock: respx.MockRouter,
+    *,
+    docverse: bool = True,
+    gafaelfawr: bool = True,
 ) -> None:
     """Mock Repertoire service discovery at `REPERTOIRE_URL`.
 
@@ -33,8 +38,22 @@ def mock_discovery(
     docverse
         Whether discovery lists the internal ``docverse`` service, at
         `DOCVERSE_API_URL`.
+    gafaelfawr
+        Whether discovery lists version ``v1`` of the internal
+        ``gafaelfawr`` service, at
+        `~tests.support.gafaelfawr.GAFAELFAWR_API_URL`. Without it, the
+        ``gafaelfawr`` service is still listed, but with no ``v1``.
     """
-    internal = {"docverse": {"url": DOCVERSE_API_URL}} if docverse else {}
+    internal: dict[str, Any] = {
+        "gafaelfawr": {
+            "url": GAFAELFAWR_URL,
+            "versions": (
+                {"v1": {"url": GAFAELFAWR_API_URL}} if gafaelfawr else {}
+            ),
+        }
+    }
+    if docverse:
+        internal["docverse"] = {"url": DOCVERSE_API_URL}
     register_mock_discovery(
         respx_mock,
         {"services": {"internal": internal}},

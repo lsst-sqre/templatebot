@@ -23,10 +23,17 @@ from rubin.repertoire import DiscoveryClient
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
-from templatebot.services.docsregistration import DocverseNotConfiguredError
+from templatebot.services.docsregistration import (
+    DocverseNotConfiguredError,
+    GitHubProjectMismatchError,
+)
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorNotFoundError
 from templatebot.storage.docverseclient import DocverseApiError, DocverseClient
+from templatebot.storage.gafaelfawrclient import (
+    GafaelfawrApiError,
+    GafaelfawrClient,
+)
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.slack import SlackWebApiClient
@@ -37,6 +44,7 @@ from tests.support.docverse import (
     mock_discovery,
     project_json,
 )
+from tests.support.gafaelfawr import GAFAELFAWR_API_URL, github_project_json
 
 CHANNEL_ID = "C12345678"
 MESSAGE_TS = "1234567890.123456"
@@ -72,6 +80,24 @@ DOCVERSE_PROJECTS_URL = f"{DOCVERSE_API_URL}/orgs/rubin/projects"
 
 DOCVERSE_PUBLISHED_URL = "https://testn-001.docs.example.org/"
 """The published URL Docverse reports for the new project."""
+
+GAFAELFAWR_PROVISION_URL = (
+    f"{GAFAELFAWR_API_URL}/github/project-templates/technote/projects"
+)
+"""Where the ``technote_docverse`` annotation's Gafaelfawr GitHub project
+template provisions projects.
+"""
+
+GITHUB_REPO_ID = 1296269
+"""The GitHub ID of every repository `FakeGitHubClient` creates."""
+
+GITHUB_OWNER_ID = 9919
+"""The GitHub ID of the owner of every repository `FakeGitHubClient`
+creates.
+"""
+
+SLACK_USER_ID = "U12345678"
+"""The Slack ID of the user who submits the template's modal."""
 
 
 @dataclass(frozen=True)
@@ -139,7 +165,12 @@ class FakeGitHubClient:
         self.created.append(data)
         self.steps.append("create_repo")
         org = url_vars["org_name"]
-        return {"html_url": f"https://github.com/{org}/{data['name']}"}
+        return {
+            "id": GITHUB_REPO_ID,
+            "name": data["name"],
+            "owner": {"login": org, "id": GITHUB_OWNER_ID},
+            "html_url": f"https://github.com/{org}/{data['name']}",
+        }
 
     async def patch(
         self, url: str, *, url_vars: dict[str, str], data: dict[str, Any]
@@ -284,24 +315,30 @@ def make_service(
 ) -> TemplateService:
     """Build a `TemplateService` wired to fakes for everything but Slack.
 
-    With ``docverse`` the service can register projects with Docverse,
-    which it discovers through Repertoire at `REPERTOIRE_URL`. Without it,
-    the service is configured as if the Gafaelfawr token or
-    ``REPERTOIRE_BASE_URL`` were unset.
+    With ``docverse`` the service can register projects with Docverse and
+    provision their Gafaelfawr GitHub projects, discovering both through
+    Repertoire at `REPERTOIRE_URL`. Without it, the service is configured
+    as if the Gafaelfawr token or ``REPERTOIRE_BASE_URL`` were unset.
     """
     logger = structlog.get_logger("templatebot")
-    docverse_client = (
-        DocverseClient(
+    docverse_client: DocverseClient | None = None
+    gafaelfawr_client: GafaelfawrClient | None = None
+    if docverse:
+        discovery_client = DiscoveryClient(
+            http_client, base_url=REPERTOIRE_URL
+        )
+        docverse_client = DocverseClient(
             http_client=http_client,
-            discovery_client=DiscoveryClient(
-                http_client, base_url=REPERTOIRE_URL
-            ),
+            discovery_client=discovery_client,
             token=SecretStr(GAFAELFAWR_TOKEN),
             logger=logger,
         )
-        if docverse
-        else None
-    )
+        gafaelfawr_client = GafaelfawrClient(
+            http_client=http_client,
+            discovery_client=discovery_client,
+            token=SecretStr(GAFAELFAWR_TOKEN),
+            logger=logger,
+        )
     return TemplateService(
         logger=logger,
         http_client=http_client,
@@ -320,6 +357,7 @@ def make_service(
             logger=logger,
         ),
         docverse_client=docverse_client,
+        gafaelfawr_client=gafaelfawr_client,
     )
 
 
@@ -345,6 +383,65 @@ def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
     return route
 
 
+def mock_gafaelfawr(
+    respx_mock: respx.MockRouter,
+    *,
+    response: httpx.Response | None = None,
+    repository_id: int = GITHUB_REPO_ID,
+    repository_owner_id: int = GITHUB_OWNER_ID,
+    steps: list[str] | None = None,
+) -> respx.Route:
+    """Mock Gafaelfawr's provisioning of GitHub projects from the
+    ``technote_docverse`` annotation's project template.
+
+    By default the provisioned project is created (201) for the requested
+    repository, bound to the repository and owner IDs `FakeGitHubClient`
+    creates repositories with. Calling this again replaces the behaviour of
+    the route, since respx reuses a route with the same pattern.
+
+    Parameters
+    ----------
+    respx_mock
+        The respx router.
+    response
+        A response to return instead of the provisioned project.
+    repository_id
+        The repository ID the provisioned project is bound to.
+    repository_owner_id
+        The repository owner ID the provisioned project is bound to.
+    steps
+        A step log to record the provisioning in.
+
+    Returns
+    -------
+    respx.Route
+        The provisioning route.
+    """
+
+    def provision(request: httpx.Request) -> httpx.Response:
+        if steps is not None:
+            steps.append("provision_gafaelfawr_project")
+        if response is not None:
+            return response
+        body = json.loads(request.content)
+        return httpx.Response(
+            201,
+            headers={"Location": f"{GAFAELFAWR_API_URL}/github/projects/42"},
+            json=github_project_json(
+                template="technote",
+                repository=body["repository"],
+                repository_id=repository_id,
+                repository_owner_id=repository_owner_id,
+                description=body["description"],
+                requested_by=body["requested_by"],
+            ),
+        )
+
+    return respx_mock.post(GAFAELFAWR_PROVISION_URL).mock(
+        side_effect=provision
+    )
+
+
 def mock_docverse(
     respx_mock: respx.MockRouter,
     *,
@@ -352,8 +449,11 @@ def mock_docverse(
     response: httpx.Response | None = None,
     steps: list[str] | None = None,
 ) -> respx.Route:
-    """Mock service discovery and Docverse's project creation for the
-    ``technote_docverse`` annotation's organization.
+    """Mock service discovery, Gafaelfawr's provisioning and Docverse's
+    project creation for the ``technote_docverse`` annotation.
+
+    Gafaelfawr provisions the project as `mock_gafaelfawr` does by default;
+    call `mock_gafaelfawr` afterwards for anything else.
 
     Parameters
     ----------
@@ -364,7 +464,7 @@ def mock_docverse(
     response
         A response to return instead of the created project.
     steps
-        A step log to record the project creation in.
+        A step log to record the provisioning and project creation in.
 
     Returns
     -------
@@ -372,6 +472,7 @@ def mock_docverse(
         The project creation route.
     """
     mock_discovery(respx_mock)
+    mock_gafaelfawr(respx_mock, steps=steps)
 
     def create(request: httpx.Request) -> httpx.Response:
         if steps is not None:
@@ -422,6 +523,7 @@ async def create_project(
             modal_values=modal_values or dict(MODAL_VALUES),
             trigger_message_ts=MESSAGE_TS,
             trigger_channel_id=CHANNEL_ID,
+            user_id=SLACK_USER_ID,
         )
 
 
@@ -1359,9 +1461,10 @@ async def test_docverse_registration_steps_run_in_order(
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
-    """The repository is created first, then the Docverse project bound to
-    it, then the repository gets Docverse's published URL as its homepage,
-    and only then is the rendered tree pushed.
+    """The repository is created first, then its Gafaelfawr GitHub project
+    is provisioned, then the Docverse project bound to it is created, then
+    the repository gets Docverse's published URL as its homepage, and only
+    then is the rendered tree pushed.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -1379,6 +1482,7 @@ async def test_docverse_registration_steps_run_in_order(
 
     assert steps == [
         "create_repo",
+        "provision_gafaelfawr_project",
         "create_docverse_project",
         "update_homepage",
         "push",
@@ -1677,4 +1781,282 @@ async def test_invalid_docverse_project_fails_preflight(
 
     assert github_client.created == []
     assert git_clone.pushes == []
+    assert docverse_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_gafaelfawr_project_is_provisioned_for_the_repository(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The repository's Gafaelfawr GitHub project comes from the annotation's
+    project template, names the repository, and records the document's
+    title and the Slack user who asked for it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert gafaelfawr_route.call_count == 1
+    request = gafaelfawr_route.calls[0].request
+    assert str(request.url) == GAFAELFAWR_PROVISION_URL
+    assert request.headers["Authorization"] == f"Bearer {GAFAELFAWR_TOKEN}"
+    assert json.loads(request.content) == {
+        "repository": f"lsst-sqre-testing/{DOCVERSE_SLUG}",
+        "description": "A Docverse technote",
+        "requested_by": f"slack:{SLACK_USER_ID}",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize("status_code", [200, 201])
+async def test_gafaelfawr_project_is_logged(
+    status_code: int,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The provisioned project is a structured event with its ID, its bot
+    user, and whether Gafaelfawr created it (201) or it already existed
+    (200); both are success, and the Docverse project is created either way.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    github_repo = f"lsst-sqre-testing/{DOCVERSE_SLUG}"
+    mock_gafaelfawr(
+        respx_mock,
+        response=httpx.Response(
+            status_code,
+            json=github_project_json(
+                template="technote",
+                repository=github_repo,
+                repository_id=GITHUB_REPO_ID,
+                repository_owner_id=GITHUB_OWNER_ID,
+                project_id=7,
+            ),
+        ),
+    )
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert docverse_route.call_count == 1
+    events = [
+        entry
+        for entry in logs
+        if entry["event"] == "gafaelfawr_github_project_provisioned"
+    ]
+    assert len(events) == 1
+    assert events[0]["gafaelfawr_project_id"] == 7
+    assert events[0]["gafaelfawr_username"] == (
+        f"bot-gh-lsst-sqre-testing-{DOCVERSE_SLUG}"
+    )
+    assert events[0]["gafaelfawr_project_created"] is (status_code == 201)
+    assert events[0]["gafaelfawr_template"] == "technote"
+    assert events[0]["github_repo"] == github_repo
+    assert events[0]["docs_platform"] == "docverse"
+    assert events[0]["docverse_org"] == "rubin"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+@pytest.mark.parametrize(
+    ("repository_id", "repository_owner_id"),
+    [
+        pytest.param(GITHUB_REPO_ID + 1, GITHUB_OWNER_ID, id="repository"),
+        pytest.param(GITHUB_REPO_ID, GITHUB_OWNER_ID + 1, id="owner"),
+    ],
+)
+async def test_github_project_for_another_repository_abandons_creation(
+    repository_id: int,
+    repository_owner_id: int,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A Gafaelfawr GitHub project bound to a different repository or owner
+    ID than the repository GitHub created would never accept its uploads,
+    so the creation is abandoned before any Docverse request.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    mock_gafaelfawr(
+        respx_mock,
+        repository_id=repository_id,
+        repository_owner_id=repository_owner_id,
+    )
+
+    with pytest.raises(GitHubProjectMismatchError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.project.repository_id == repository_id
+    assert exc_info.value.project.repository_owner_id == repository_owner_id
+    assert exc_info.value.repository.id == GITHUB_REPO_ID
+    assert exc_info.value.repository.owner_id == GITHUB_OWNER_ID
+    assert str(repository_id) in str(exc_info.value)
+    assert docverse_route.call_count == 0
+    assert github_client.patched == []
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_gafaelfawr_rejection_stops_before_docverse(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A GitHub project Gafaelfawr refuses is a typed error carrying its
+    error type, raised after the repository exists but before any Docverse
+    request.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(
+        respx_mock,
+        response=httpx.Response(
+            409,
+            json={
+                "detail": [
+                    {
+                        "msg": "Template technote is disabled",
+                        "type": "template_disabled",
+                    }
+                ]
+            },
+        ),
+    )
+
+    with pytest.raises(GafaelfawrApiError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.error_type == "template_disabled"
+    assert gafaelfawr_route.call_count == 1
+    assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+NO_GAFAELFAWR_CASES = [
+    pytest.param(
+        "ltd_annotated",
+        {
+            "name": "testdoc",
+            "title": "A test document",
+            "github_org": "lsst-sqre",
+        },
+        "testdoc",
+        id="ltd-annotated",
+    ),
+    pytest.param(
+        "technote_rst",
+        {"title": "A technote", "Series": "test"},
+        "testn-001",
+        id="ltd-legacy",
+    ),
+    pytest.param("safir_fastapi_app", MODAL_VALUES, None, id="no-docs"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    ("template_name", "modal_values", "ltd_slug"), NO_GAFAELFAWR_CASES
+)
+async def test_non_docverse_templates_make_no_gafaelfawr_request(
+    template_name: str,
+    modal_values: dict[str, str],
+    ltd_slug: str | None,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """LTD-registered and unannotated templates never touch Gafaelfawr or
+    Docverse, even where both are configured.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    if ltd_slug is not None:
+        mock_ltd_keeper(respx_mock, slug=ltd_slug)
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+
+    await create_project(
+        template=template_name,
+        github_client=github_client,
+        modal_values=modal_values,
+        docverse=True,
+    )
+
+    assert len(github_client.created) == 1
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert "roundtable.example.org" not in {
+        call.request.url.host for call in respx_mock.calls
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_gafaelfawr_missing_from_discovery_fails_preflight(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """If service discovery doesn't list Gafaelfawr's v1 API, the GitHub
+    project could never be provisioned, so the creation stops in preflight
+    with a configuration error before the repository is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    mock_discovery(respx_mock, gafaelfawr=False)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+
+    with pytest.raises(DocverseNotConfiguredError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.template_name == "technote_docverse"
+    assert "gafaelfawr" in exc_info.value.reason
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    assert gafaelfawr_route.call_count == 0
     assert docverse_route.call_count == 0

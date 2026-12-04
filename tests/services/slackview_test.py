@@ -31,11 +31,16 @@ from templatebot.templateannotation import TemplateAnnotationError
 from tests.services.template_test import (
     CHANNEL_ID,
     CHAT_UPDATE_URL,
+    DOCVERSE_MODAL_VALUES,
     MESSAGE_TS,
     OK,
     TEMPLATES_DIR,
+    FakeGitClone,
     FakeGitHubClient,
+    FakeRenderer,
     make_service,
+    mock_docverse,
+    mock_gafaelfawr,
 )
 
 CHAT_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
@@ -114,8 +119,13 @@ async def submit_view(
     metadata: TemplateVariablesModalMetadata,
     modal_values: dict[str, str],
     alert_webhook: str | None = None,
+    docverse: bool = False,
 ) -> None:
-    """Drive ``handle_view_submission`` against the fakes."""
+    """Drive ``handle_view_submission`` against the fakes.
+
+    With ``docverse`` the template service is configured for Docverse
+    registration, as in `~tests.services.template_test.make_service`.
+    """
     logger = structlog.get_logger("templatebot")
     alert_client = (
         SlackWebhookClient(
@@ -136,7 +146,7 @@ async def submit_view(
             ),
             repo_manager=cast("RepoManager", FakeRepoManager(template)),
             template_service=make_service(
-                http_client, github_client=github_client
+                http_client, github_client=github_client, docverse=docverse
             ),
             slack_alert_client=alert_client,
         )
@@ -1002,3 +1012,39 @@ async def test_docverse_not_configured_tells_the_user_nothing_was_created(
     alert = alert_route.calls[-1].request.content.decode()
     assert "DocverseNotConfiguredError" in alert
     assert "technote_docverse" in alert
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_github_project_is_requested_by_the_submitting_user(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Gafaelfawr GitHub project of a Docverse-annotated project records
+    the Slack user who submitted the modal as who requested it.
+    """
+    monkeypatch.setattr(TemplateService, "_render_template", FakeRenderer())
+    monkeypatch.setattr(
+        "templatebot.services.template.GitClone", FakeGitClone()
+    )
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+
+    await submit_view(
+        template=ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / "technote_docverse")
+        ),
+        github_client=FakeGitHubClient(),
+        metadata=make_metadata(
+            template_name="technote_docverse", template_type="project"
+        ),
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert gafaelfawr_route.call_count == 1
+    body = json.loads(gafaelfawr_route.calls[0].request.content)
+    assert body["requested_by"] == f"slack:{USER_ID}"
