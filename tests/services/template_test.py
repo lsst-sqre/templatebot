@@ -36,7 +36,12 @@ from templatebot.services.docsregistration import (
     DocverseSlugTakenError,
     GitHubProjectMismatchError,
 )
-from templatebot.services.template import TemplateRenderError, TemplateService
+from templatebot.services.template import (
+    MAX_SERIAL_ATTEMPTS,
+    NoFreeSerialNumberError,
+    TemplateRenderError,
+    TemplateService,
+)
 from templatebot.storage.authordb import AuthorNotFoundError
 from templatebot.storage.docverseclient import DocverseApiError, DocverseClient
 from templatebot.storage.gafaelfawrclient import (
@@ -44,6 +49,7 @@ from templatebot.storage.gafaelfawrclient import (
     GafaelfawrClient,
 )
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
+from templatebot.storage.githubrepo import GitHubRepoNameConflictError
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.retry import MAX_ATTEMPTS
 from templatebot.storage.slack import SlackWebApiClient
@@ -57,6 +63,11 @@ from tests.support.docverse import (
     project_json,
 )
 from tests.support.gafaelfawr import GAFAELFAWR_API_URL, github_project_json
+from tests.support.github import (
+    NAME_EXISTS_BODY,
+    github_error,
+    github_error_body,
+)
 
 CHANNEL_ID = "C12345678"
 MESSAGE_TS = "1234567890.123456"
@@ -170,6 +181,10 @@ class FakeGitHubClient:
     ``PATCH /repos/{owner}/{repo}`` behind `GitHubRepo.update_homepage`, and
     the paginated ``GET /orgs/{org}/repos`` listing that
     ``TemplateService._assign_technote_repo_serial`` walks.
+
+    A name in ``taken`` is one another creation took after the listing:
+    it is not listed, but GitHub refuses to create a repository with it,
+    answering as it does for a name that already exists.
     """
 
     oauth_token = "gh-token"
@@ -179,14 +194,20 @@ class FakeGitHubClient:
         self.patch_error: Exception | None = None
         self.getiter_error: Exception | None = None
         self.repos: list[str] = []
+        self.taken: set[str] = set()
         self.created: list[dict[str, Any]] = []
+        self.refused: list[str] = []
         self.patched: list[dict[str, Any]] = []
         self.steps: list[str] = []
 
     async def post(
         self, url: str, *, url_vars: dict[str, str], data: dict[str, Any]
     ) -> dict[str, Any]:
+        if data["name"] in self.taken:
+            self.refused.append(data["name"])
+            raise github_error(422, NAME_EXISTS_BODY)
         if self.error is not None:
+            self.refused.append(data["name"])
             raise self.error
         self.created.append(data)
         self.steps.append("create_repo")
@@ -1234,6 +1255,47 @@ async def test_unchanged_template_values_reuse_the_render(
 
     assert current is rendered
     assert len(renderer.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing", "exclude", "expected"),
+    [
+        pytest.param([], set(), 1, id="first"),
+        pytest.param(["testn-001", "testn-002"], set(), 3, id="next"),
+        pytest.param(["testn-001", "testn-003"], set(), 2, id="gap"),
+        pytest.param([], {1}, 2, id="first-excluded"),
+        pytest.param(["testn-001", "testn-002"], {3}, 4, id="next-excluded"),
+        pytest.param(["testn-001", "testn-003"], {2}, 4, id="gap-excluded"),
+        pytest.param(
+            ["testn-001", "testn-004"], {2, 3}, 5, id="gaps-excluded"
+        ),
+        pytest.param(
+            ["testn-001", "testn-004"], {2}, 3, id="one-gap-excluded"
+        ),
+    ],
+)
+async def test_serial_assignment_skips_excluded_numbers(
+    existing: list[str],
+    exclude: set[int],
+    expected: int,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A technote gets the lowest number that neither names a repository in
+    its series nor has been ruled out, even where that means leaving a gap
+    in the series unfilled.
+    """
+    github_client.repos = [*existing, "other-repo", "dmtn-002"]
+    template_values = {"github_org": "lsst-sqre-testing", "series": "TESTN"}
+
+    async with httpx.AsyncClient() as http_client:
+        service = make_service(http_client, github_client=github_client)
+        number = await service._assign_technote_repo_serial(
+            template_values, exclude=exclude
+        )
+
+    assert number == expected
+    assert template_values["serial_number"] == f"{expected:03d}"
 
 
 @pytest.mark.asyncio
@@ -2617,3 +2679,244 @@ async def test_gafaelfawr_missing_from_discovery_fails_preflight(
     assert git_clone.pushes == []
     assert gafaelfawr_route.call_count == 0
     assert docverse_route.call_count == 0
+
+
+TECHNOTE_MODAL_VALUES = {"title": "A technote", "Series": "test"}
+"""Modal values for the ``technote_rst`` template."""
+
+TECHNOTE_OWNER = "lsst-sqre-testing"
+"""The GitHub organization `TECHNOTE_MODAL_VALUES` creates technotes in."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_taken_technote_name_is_created_with_the_next_number(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """When another creation takes the assigned technote number between the
+    listing and the repository creation, the technote gets the next number:
+    the template is rendered again with it, and that render is what is
+    pushed to the repository created with it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    ltd_route = mock_ltd_keeper(respx_mock, slug="testn-002")
+    github_client.taken = {"testn-001"}
+
+    await create_project(
+        template="technote_rst",
+        github_client=github_client,
+        modal_values=TECHNOTE_MODAL_VALUES,
+    )
+
+    assert github_client.refused == ["testn-001"]
+    assert [repo["name"] for repo in github_client.created] == ["testn-002"]
+    assert [
+        call["template_values"]["serial_number"] for call in renderer.calls
+    ] == ["001", "002"]
+    assert git_clone.paths == [renderer.project_dirs[-1]]
+    assert git_clone.pushes == [
+        f"https://github.com/{TECHNOTE_OWNER}/testn-002"
+    ]
+    assert json.loads(ltd_route.calls[0].request.content)["slug"] == (
+        "testn-002"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_skipped_serial_number_is_logged(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A number taken by another creation is an ordinary race, logged as a
+    skipped serial number with the number, the reason and the attempt.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug="testn-003")
+    github_client.taken = {"testn-001", "testn-002"}
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_rst",
+            github_client=github_client,
+            modal_values=TECHNOTE_MODAL_VALUES,
+        )
+
+    events = [
+        entry for entry in logs if entry["event"] == "serial_number_skipped"
+    ]
+    assert [
+        (event["serial_number"], event["reason"], event["attempt"])
+        for event in events
+    ] == [(1, "github_name_conflict", 1), (2, "github_name_conflict", 2)]
+    assert [event["github_repo"] for event in events] == [
+        f"{TECHNOTE_OWNER}/testn-001",
+        f"{TECHNOTE_OWNER}/testn-002",
+    ]
+    assert {event["log_level"] for event in events} == {"info"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_technote_creation_gives_up_after_the_attempt_limit(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """When the number of every attempt is taken, the creation is abandoned
+    with an error naming the numbers tried. Every refused creation created
+    nothing, so nothing exists and nothing is registered or pushed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    ltd_route = respx_mock.post("https://keeper.lsst.codes/products/")
+    github_client.taken = {"testn-001", "testn-002", "testn-003", "testn-004"}
+
+    with pytest.raises(NoFreeSerialNumberError) as exc_info:
+        await create_project(
+            template="technote_rst",
+            github_client=github_client,
+            modal_values=TECHNOTE_MODAL_VALUES,
+        )
+
+    assert MAX_SERIAL_ATTEMPTS == 3
+    assert exc_info.value.serial_numbers == (1, 2, 3)
+    assert exc_info.value.repository_names == (
+        "testn-001",
+        "testn-002",
+        "testn-003",
+    )
+    assert exc_info.value.github_owner == TECHNOTE_OWNER
+    assert "testn-001, testn-002, testn-003" in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, GitHubRepoNameConflictError)
+    assert github_client.refused == ["testn-001", "testn-002", "testn-003"]
+    assert github_client.created == []
+    assert len(renderer.calls) == MAX_SERIAL_ATTEMPTS
+    assert ltd_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            github_error(
+                422,
+                github_error_body(
+                    {
+                        "resource": "Repository",
+                        "code": "invalid",
+                        "field": "homepage",
+                    }
+                ),
+            ),
+            id="other-422",
+        ),
+        pytest.param(
+            github_error(403, {"message": "Resource not accessible"}),
+            id="forbidden",
+        ),
+        pytest.param(
+            github_error(502, {"message": "Server Error"}), id="server-error"
+        ),
+    ],
+)
+async def test_other_technote_creation_errors_are_not_retried(
+    error: Exception,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+) -> None:
+    """Only a taken name moves on to the next number. Any other refusal of
+    the technote's repository propagates as it is, after one attempt.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    github_client.error = error
+
+    with capture_logs() as logs, pytest.raises(type(error)) as exc_info:
+        await create_project(
+            template="technote_rst",
+            github_client=github_client,
+            modal_values=TECHNOTE_MODAL_VALUES,
+        )
+
+    assert exc_info.value is error
+    assert github_client.refused == ["testn-001"]
+    assert len(renderer.calls) == 1
+    assert not [
+        entry for entry in logs if entry["event"] == "serial_number_skipped"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_taken_user_chosen_name_is_not_retried(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+) -> None:
+    """A repository name the user chose is never swapped for another: when
+    it is taken, the creation stops with a name-conflict error after one
+    attempt, and nothing is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    github_client.taken = {"testapp"}
+
+    with pytest.raises(GitHubRepoNameConflictError) as exc_info:
+        await create_project(github_client=github_client, modal_values=None)
+
+    assert exc_info.value.owner == "lsst-sqre"
+    assert exc_info.value.name == "testapp"
+    assert github_client.refused == ["testapp"]
+    assert github_client.created == []
+    assert len(renderer.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_technote_checks_the_slug_of_the_next_number(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """For a Docverse technote, the next number's slug is checked in
+    Docverse before its repository is created, and the Docverse project is
+    created with that number.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    next_slug_route = respx_mock.get(
+        f"{DOCVERSE_PROJECTS_URL}/testn-002",
+        params={"include_deleted": "true"},
+    ).mock(return_value=safir_error(404, "not_found"))
+    github_client.taken = {DOCVERSE_SLUG}
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert next_slug_route.call_count == 1
+    assert [repo["name"] for repo in github_client.created] == ["testn-002"]
+    assert docverse_route.call_count == 1
+    body = json.loads(docverse_route.calls[0].request.content)
+    assert body["slug"] == "testn-002"
+    assert body["github"] == {"owner": TECHNOTE_OWNER, "repo": "testn-002"}

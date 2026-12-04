@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -23,7 +24,10 @@ from templatebot.storage.docverseclient import DocverseClient
 from templatebot.storage.gafaelfawrclient import GafaelfawrClient
 from templatebot.storage.gitclone import GitClone
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
-from templatebot.storage.githubrepo import GitHubRepo
+from templatebot.storage.githubrepo import (
+    GitHubRepo,
+    GitHubRepoNameConflictError,
+)
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.slack import (
     SlackApiError,
@@ -54,7 +58,94 @@ from .docsregistration import (
     LtdDocsRegistrar,
 )
 
-__all__ = ["RenderedProject", "TemplateRenderError", "TemplateService"]
+__all__ = [
+    "MAX_SERIAL_ATTEMPTS",
+    "NoFreeSerialNumberError",
+    "RenderedProject",
+    "TemplateRenderError",
+    "TemplateService",
+]
+
+MAX_SERIAL_ATTEMPTS = 3
+"""The most serial numbers one creation of an auto-numbered template tries.
+
+Each attempt that finds its number taken rules it out and moves on to the
+next free number.
+"""
+
+
+class NoFreeSerialNumberError(Exception):
+    """Raised when every serial number tried for an auto-numbered repository
+    turned out to be taken.
+
+    Each attempt assigned the lowest number not yet ruled out, and GitHub
+    refused to create the repository because its name already existed. A
+    refused repository creation creates nothing, so nothing exists when this
+    is raised. The last refusal is chained as this error's cause.
+
+    Parameters
+    ----------
+    github_owner
+        The GitHub organization the repository was to be created in.
+    series
+        The document series, such as ``SQR``.
+    serial_numbers
+        The serial numbers that were tried, in order.
+    """
+
+    def __init__(
+        self,
+        *,
+        github_owner: str,
+        series: str,
+        serial_numbers: Sequence[int],
+    ) -> None:
+        self.github_owner = github_owner
+        self.series = series
+        self.serial_numbers = tuple(serial_numbers)
+        super().__init__(
+            f"No free {series} number was found in {github_owner} within "
+            f"{len(self.serial_numbers)} attempts. GitHub refused each of "
+            f"{', '.join(self.repository_names)} because the name already "
+            "existed."
+        )
+
+    @property
+    def formatted_serial_numbers(self) -> tuple[str, ...]:
+        """The serial numbers that were tried, as they appear in document
+        handles (such as ``001``), in order.
+        """
+        return tuple(
+            _format_serial_number(number) for number in self.serial_numbers
+        )
+
+    @property
+    def repository_names(self) -> tuple[str, ...]:
+        """The names of the repositories that were tried, in order."""
+        return tuple(
+            _serial_repo_name(self.series, serial_number)
+            for serial_number in self.formatted_serial_numbers
+        )
+
+
+def _format_serial_number(number: int) -> str:
+    """Format a serial number as it appears in a document handle."""
+    return f"{number:03d}"
+
+
+def _serial_repo_name(series: str, serial_number: str) -> str:
+    """Name the repository of a numbered document, such as ``sqr-001``."""
+    return f"{series.lower()}-{serial_number}"
+
+
+def _is_auto_numbered(template: ProjectTemplate) -> bool:
+    """Tell whether templatebot assigns the repository names of a template's
+    projects itself, as a serial number in a document series.
+
+    The user cannot choose such a name, so templatebot moves on to the next
+    number when the one it assigned turns out to be taken.
+    """
+    return template.name.startswith("technote_")
 
 
 class TemplateRenderError(Exception):
@@ -103,6 +194,47 @@ class RenderedProject:
     """A private copy of the template values the project was rendered from.
 
     The repository name is derived from these values, so they cover it too.
+    """
+
+
+@dataclass(frozen=True)
+class _NewRepository:
+    """The GitHub repository to create for a new project."""
+
+    owner: str
+    """The repository's owner (an organization)."""
+
+    name: str
+    """The repository's name."""
+
+    description: str | None
+    """The repository's description, if any."""
+
+
+@dataclass(frozen=True)
+class _ProjectRepository:
+    """A GitHub repository created for a new project, with what it was
+    created from.
+    """
+
+    repository: CreatedRepository
+    """The repository GitHub created."""
+
+    github_repo: GitHubRepo
+    """The storage interface to the repository."""
+
+    github_client: GitHubAPI
+    """The GitHub client for the repository's owner."""
+
+    docs_project: DocsProject
+    """The documentation project named for the repository."""
+
+    homepage: str | None
+    """The homepage the repository was created with, if any."""
+
+    rendered: RenderedProject
+    """The project rendered for the repository, from the same template
+    values.
     """
 
 
@@ -319,7 +451,7 @@ class TemplateService:
                 **(log_context or {}),
             )
 
-    async def create_project_from_template(  # noqa: PLR0912 PLR0915 C901
+    async def create_project_from_template(
         self,
         *,
         template: ProjectTemplate,
@@ -335,6 +467,12 @@ class TemplateService:
         are turned into template variables and before anything is created,
         so a broken template costs nothing. That same render is what gets
         pushed once the repository exists.
+
+        For a template whose repository names templatebot assigns itself as
+        serial numbers (``technote_*``), a number that another creation took
+        between the GitHub repository listing and the repository creation is
+        ruled out, and the creation goes on with the next free number and a
+        render of its own, for up to `MAX_SERIAL_ATTEMPTS` numbers.
 
         Parameters
         ----------
@@ -357,6 +495,14 @@ class TemplateService:
         TemplateRenderError
             Raised if the template fails to render. Nothing has been created
             when this is raised.
+        NoFreeSerialNumberError
+            Raised if, for an auto-numbered template, GitHub refused the
+            repository of every serial number tried because its name already
+            existed. Nothing has been created when this is raised.
+        templatebot.storage.githubrepo.GitHubRepoNameConflictError
+            Raised if GitHub refuses the repository of a template whose
+            repository name the user chose, because that name already
+            exists. Nothing has been created when this is raised.
         templatebot.templateannotation.TemplateAnnotationError
             Raised if the template's ``templatebot`` annotation is invalid.
             Nothing has been created when this is raised.
@@ -403,12 +549,6 @@ class TemplateService:
             template=template, git_ref=git_ref
         )
 
-        # Values for the repository creation. We'll set these during the
-        # pre-processing steps.
-        github_owner: str
-        github_name: str
-        github_description: str | None = None
-
         # Preprocessing steps. First convert values from the Slack modal into
         # cookiecutter template variables. This expands the templatekit
         # preset_groups and preset_options into the full set of template
@@ -426,121 +566,34 @@ class TemplateService:
         # the same trigger message.
         await self._expand_author_id_variable(template_values)
 
-        # Derive the repository's name and description. The documentation
-        # platform was decided by the annotation above, not here.
-        if template.name.startswith("technote_"):
-            # Handle preprocessing steps for technotes. These have
-            # automatically assigned repository/serial numbers
-            await self._assign_technote_repo_serial(template_values)
-            github_owner = template_values["github_org"]
-            github_name = (
-                f"{template_values['series'].lower()}"
-                f"-{template_values['serial_number']}"
-            )
-            github_description = template_values["title"]
-
-        elif template.name == "latex_lsstdoc":
-            # Preprocessing steps for change control documents hosted in
-            # docushare. These have manually-assigned serial numbers.
-            #
-            # The latex_lsstdoc dialog has no handle field. Its "Document
-            # series" preset menu sets the series, and the author enters the
-            # serial number on its own. The template derives the handle from
-            # those two values when it is rendered.
-            series = template_values["series"]
-            serial_number = template_values["serial_number"].strip()
-            if re.fullmatch(r"[0-9]+", serial_number) is None:
-                # The serial number becomes part of the repository name and
-                # the documentation slug, so it must be only the number.
-                # TODO(jonathansick): send a Slack message to the user
-                raise ValueError(
-                    f"The serial number of a {series} document must be a "
-                    f"number, such as 151 for LDM-151: "
-                    f"{template_values['serial_number']!r}"
-                )
-            # TODO(jonathansick): Verify the document handle is not for a
-            # document that already exists.
-            template_values["serial_number"] = serial_number
-            github_owner = template_values["github_org"]
-            github_name = f"{series.lower()}-{serial_number}"
-            github_description = template_values["title"]
-
-        elif template.name == "test_report":
-            # In test_report templates the series and serial_number are
-            # manually assigned.
-            github_name = (
-                f"{template_values['series'].lower()}-"
-                f"{template_values['serial_number']}"
-            )
-            github_owner = template_values["github_org"]
-            github_description = template_values["title"]
-
-        elif template.name == "stack_package":
-            github_name = template_values["package_name"]
-            github_owner = template_values["github_org"]
-            github_description = "A package in the LSST Science Pipelines."
-
-        else:
-            # A generic repository template. By definition the "name"
-            # is treated as teh github repo name, and the "github_org"
-            # is the owner.
-            github_name = template_values["name"]
-            github_owner = template_values["github_org"]
-            if "summary" in template_values:
-                github_description = template_values["summary"]
-            elif "description" in template_values:
-                github_description = template_values["description"]
-
-        # The documentation project is named for the repository. Document
-        # templates have a title; any other template falls back to the
-        # repository's description or name.
-        docs_project = DocsProject(
-            slug=github_name,
-            title=template_values.get("title")
-            or github_description
-            or github_name,
-        )
-
         # The rendered tree lives in this directory from the preflight render
         # until it has been pushed.
         with TemporaryDirectory() as tmp_dir:
             work_dir = Path(tmp_dir)
 
-            # Preflight: render the template before anything is created, so a
-            # broken template stops the creation while nothing exists yet.
-            # A failure raises TemplateRenderError, which propagates to the
-            # view service's seam: that seam owns the user-facing message.
-            rendered = self._render_project(
-                template=template,
-                template_values=template_values,
-                git_ref=git_ref,
-                work_dir=work_dir,
-            )
-            if docs_registrar is not None:
-                await docs_registrar.preflight(docs_project)
-
-            # Create the repository on GitHub
-            f = self._github_client_factory
-            github_client = await f.create_installation_client_for_org(
-                github_owner
-            )
-            github_repo = GitHubRepo(
-                owner=github_owner,
-                name=github_name,
-                github_client=github_client,
-                logger=self._logger,
-            )
-            homepage = (
-                docs_registrar.repository_homepage(docs_project)
-                if docs_registrar is not None
-                else None
-            )
-            github_repo_info = await github_repo.create_repo(
-                homepage=homepage, description=github_description
-            )
-            github_repo_url = github_repo_info["html_url"]
-            if github_repo_url is None:
-                raise RuntimeError("No GitHub repository URL was created.")
+            # Name the repository, render the template and run the preflight
+            # checks, then create the repository on GitHub. A broken template
+            # stops the creation while nothing exists yet: a render failure
+            # raises TemplateRenderError, which propagates to the view
+            # service's seam, since that seam owns the user-facing message.
+            if _is_auto_numbered(template):
+                created = await self._create_numbered_repository(
+                    template=template,
+                    git_ref=git_ref,
+                    template_values=template_values,
+                    docs_registrar=docs_registrar,
+                    work_dir=work_dir,
+                )
+            else:
+                created = await self._create_named_repository(
+                    template=template,
+                    git_ref=git_ref,
+                    template_values=template_values,
+                    docs_registrar=docs_registrar,
+                    work_dir=work_dir,
+                )
+            repository = created.repository
+            github_repo_url = repository.html_url
 
             # From here on the repository exists, and nothing is rolled
             # back. Each remaining step runs as a step of this progress, so
@@ -550,14 +603,8 @@ class TemplateService:
             docs_site: DocsSite | None = None
             if docs_registrar is not None:
                 docs_site = await docs_registrar.register(
-                    docs_project,
-                    repository=CreatedRepository(
-                        owner=github_owner,
-                        name=github_name,
-                        html_url=github_repo_url,
-                        id=github_repo_info["id"],
-                        owner_id=github_repo_info["owner"]["id"],
-                    ),
+                    created.docs_project,
+                    repository=repository,
                     user_id=user_id,
                     progress=progress,
                 )
@@ -566,25 +613,27 @@ class TemplateService:
                 # homepage now.
                 if (
                     docs_site.published_url is not None
-                    and docs_site.published_url != homepage
+                    and docs_site.published_url != created.homepage
                 ):
                     with progress.step(CreationStep.update_homepage):
                         await self._update_homepage(
-                            github_repo,
+                            created.github_repo,
                             homepage=docs_site.published_url,
                             logger=self._logger.bind(
                                 **docs_registrar.log_context,
-                                github_repo=f"{github_owner}/{github_name}",
+                                github_repo=(
+                                    f"{repository.owner}/{repository.name}"
+                                ),
                             ),
                         )
 
             with progress.step(CreationStep.push):
                 # The pushed tree must come from the same template values as
-                # the repository that was created. Nothing changes them yet,
-                # but if anything ever does, this renders the template again
-                # first.
+                # the repository that was created. Nothing changes them
+                # after the repository is created, but if anything ever
+                # does, this renders the template again first.
                 rendered = self._rerender_if_stale(
-                    rendered,
+                    created.rendered,
                     template=template,
                     template_values=template_values,
                     git_ref=git_ref,
@@ -593,7 +642,7 @@ class TemplateService:
                 self._push_project(
                     rendered=rendered,
                     template=template,
-                    github_client=github_client,
+                    github_client=created.github_client,
                     github_repo_url=github_repo_url,
                 )
 
@@ -659,6 +708,292 @@ class TemplateService:
             text="Your new project is ready!",
             blocks=reply_blocks,
             log_context={"github_repo_url": github_repo_url},
+        )
+
+    async def _create_named_repository(
+        self,
+        *,
+        template: ProjectTemplate,
+        git_ref: str,
+        template_values: dict[str, str],
+        docs_registrar: DocsRegistrar | None,
+        work_dir: Path,
+    ) -> _ProjectRepository:
+        """Create the repository of a template whose projects' repository
+        names come from the submitted values.
+
+        The user chose the name, so a name that turns out to be taken is not
+        retried with another one.
+
+        Raises
+        ------
+        templatebot.storage.githubrepo.GitHubRepoNameConflictError
+            Raised if GitHub refuses the repository because its name already
+            exists. Nothing has been created when this is raised.
+        TemplateRenderError
+            Raised if the template fails to render. Nothing has been created
+            when this is raised.
+        """
+        repository = self._name_repository(
+            template=template, template_values=template_values
+        )
+        rendered = self._render_project(
+            template=template,
+            template_values=template_values,
+            git_ref=git_ref,
+            work_dir=work_dir,
+        )
+        return await self._preflight_and_create_repository(
+            repository,
+            rendered=rendered,
+            template_values=template_values,
+            docs_registrar=docs_registrar,
+        )
+
+    async def _create_numbered_repository(
+        self,
+        *,
+        template: ProjectTemplate,
+        git_ref: str,
+        template_values: dict[str, str],
+        docs_registrar: DocsRegistrar | None,
+        work_dir: Path,
+    ) -> _ProjectRepository:
+        """Create the repository of an auto-numbered template, moving on to
+        the next serial number when the assigned one is taken.
+
+        Each attempt, up to `MAX_SERIAL_ATTEMPTS`, assigns the lowest serial
+        number that is free in the GitHub repository listing and has not
+        been ruled out, renders the template with it, runs the preflight
+        checks and creates the repository. If GitHub refuses the repository
+        because another creation took its name since the listing, the number
+        is ruled out and the next attempt runs. Nothing is created by a
+        refused attempt.
+
+        Raises
+        ------
+        NoFreeSerialNumberError
+            Raised if GitHub refused the repository of every attempt because
+            its name already existed. Nothing has been created when this is
+            raised.
+        TemplateRenderError
+            Raised if the template fails to render. Nothing has been created
+            when this is raised.
+        """
+        tried: list[int] = []
+        rendered: RenderedProject | None = None
+        conflict: GitHubRepoNameConflictError | None = None
+        for attempt in range(1, MAX_SERIAL_ATTEMPTS + 1):
+            number = await self._assign_technote_repo_serial(
+                template_values, exclude=tried
+            )
+            tried.append(number)
+            repository = self._name_repository(
+                template=template, template_values=template_values
+            )
+            # Every newly assigned number gets its own render: the guard
+            # renders again whenever the values changed since the last one.
+            rendered = (
+                self._render_project(
+                    template=template,
+                    template_values=template_values,
+                    git_ref=git_ref,
+                    work_dir=work_dir,
+                )
+                if rendered is None
+                else self._rerender_if_stale(
+                    rendered,
+                    template=template,
+                    template_values=template_values,
+                    git_ref=git_ref,
+                    work_dir=work_dir,
+                )
+            )
+            try:
+                return await self._preflight_and_create_repository(
+                    repository,
+                    rendered=rendered,
+                    template_values=template_values,
+                    docs_registrar=docs_registrar,
+                )
+            except GitHubRepoNameConflictError as e:
+                # Another creation took the number after the listing. That
+                # is an ordinary race, so it is logged, not alerted on.
+                conflict = e
+                self._logger.info(
+                    "serial_number_skipped",
+                    serial_number=number,
+                    reason="github_name_conflict",
+                    attempt=attempt,
+                    github_repo=f"{repository.owner}/{repository.name}",
+                )
+        raise NoFreeSerialNumberError(
+            github_owner=template_values["github_org"],
+            series=template_values["series"],
+            serial_numbers=tried,
+        ) from conflict
+
+    async def _preflight_and_create_repository(
+        self,
+        repository: _NewRepository,
+        *,
+        rendered: RenderedProject,
+        template_values: dict[str, str],
+        docs_registrar: DocsRegistrar | None,
+    ) -> _ProjectRepository:
+        """Run the documentation preflight for a repository name, then
+        create the repository on GitHub.
+
+        Parameters
+        ----------
+        repository
+            The repository to create.
+        rendered
+            The project rendered for the repository.
+        template_values
+            The template values the project was rendered from.
+        docs_registrar
+            The template's documentation registration, if any.
+
+        Raises
+        ------
+        templatebot.storage.githubrepo.GitHubRepoNameConflictError
+            Raised if GitHub refuses the repository because its name already
+            exists. Nothing has been created when this is raised.
+        """
+        # The documentation project is named for the repository. Document
+        # templates have a title; any other template falls back to the
+        # repository's description or name.
+        docs_project = DocsProject(
+            slug=repository.name,
+            title=template_values.get("title")
+            or repository.description
+            or repository.name,
+        )
+        if docs_registrar is not None:
+            await docs_registrar.preflight(docs_project)
+
+        f = self._github_client_factory
+        github_client = await f.create_installation_client_for_org(
+            repository.owner
+        )
+        github_repo = GitHubRepo(
+            owner=repository.owner,
+            name=repository.name,
+            github_client=github_client,
+            logger=self._logger,
+        )
+        homepage = (
+            docs_registrar.repository_homepage(docs_project)
+            if docs_registrar is not None
+            else None
+        )
+        github_repo_info = await github_repo.create_repo(
+            homepage=homepage, description=repository.description
+        )
+        github_repo_url = github_repo_info["html_url"]
+        if github_repo_url is None:
+            raise RuntimeError("No GitHub repository URL was created.")
+        return _ProjectRepository(
+            repository=CreatedRepository(
+                owner=repository.owner,
+                name=repository.name,
+                html_url=github_repo_url,
+                id=github_repo_info["id"],
+                owner_id=github_repo_info["owner"]["id"],
+            ),
+            github_repo=github_repo,
+            github_client=github_client,
+            docs_project=docs_project,
+            homepage=homepage,
+            rendered=rendered,
+        )
+
+    def _name_repository(
+        self, *, template: ProjectTemplate, template_values: dict[str, str]
+    ) -> _NewRepository:
+        """Derive the owner, name and description of a project's repository
+        from its template values.
+
+        For an auto-numbered template the serial number must already be
+        assigned. For ``latex_lsstdoc`` the submitted serial number is
+        stored in the template values without its surrounding whitespace.
+
+        Raises
+        ------
+        ValueError
+            Raised if a ``latex_lsstdoc`` serial number is not a number.
+        """
+        if _is_auto_numbered(template):
+            # Technotes have automatically assigned repository/serial
+            # numbers, assigned before this is called.
+            return _NewRepository(
+                owner=template_values["github_org"],
+                name=_serial_repo_name(
+                    template_values["series"],
+                    template_values["serial_number"],
+                ),
+                description=template_values["title"],
+            )
+
+        if template.name == "latex_lsstdoc":
+            # Preprocessing steps for change control documents hosted in
+            # docushare. These have manually-assigned serial numbers.
+            #
+            # The latex_lsstdoc dialog has no handle field. Its "Document
+            # series" preset menu sets the series, and the author enters the
+            # serial number on its own. The template derives the handle from
+            # those two values when it is rendered.
+            series = template_values["series"]
+            serial_number = template_values["serial_number"].strip()
+            if re.fullmatch(r"[0-9]+", serial_number) is None:
+                # The serial number becomes part of the repository name and
+                # the documentation slug, so it must be only the number.
+                # TODO(jonathansick): send a Slack message to the user
+                raise ValueError(
+                    f"The serial number of a {series} document must be a "
+                    f"number, such as 151 for LDM-151: "
+                    f"{template_values['serial_number']!r}"
+                )
+            # TODO(jonathansick): Verify the document handle is not for a
+            # document that already exists.
+            template_values["serial_number"] = serial_number
+            return _NewRepository(
+                owner=template_values["github_org"],
+                name=f"{series.lower()}-{serial_number}",
+                description=template_values["title"],
+            )
+
+        if template.name == "test_report":
+            # In test_report templates the series and serial_number are
+            # manually assigned.
+            return _NewRepository(
+                owner=template_values["github_org"],
+                name=_serial_repo_name(
+                    template_values["series"],
+                    template_values["serial_number"],
+                ),
+                description=template_values["title"],
+            )
+
+        if template.name == "stack_package":
+            return _NewRepository(
+                owner=template_values["github_org"],
+                name=template_values["package_name"],
+                description="A package in the LSST Science Pipelines.",
+            )
+
+        # A generic repository template. By definition the "name" is treated
+        # as the github repo name, and the "github_org" is the owner.
+        description: str | None = None
+        if "summary" in template_values:
+            description = template_values["summary"]
+        elif "description" in template_values:
+            description = template_values["description"]
+        return _NewRepository(
+            owner=template_values["github_org"],
+            name=template_values["name"],
+            description=description,
         )
 
     def _create_docs_registrar(
@@ -870,14 +1205,31 @@ class TemplateService:
         )
 
     async def _assign_technote_repo_serial(
-        self, template_values: dict[str, str]
-    ) -> None:
+        self,
+        template_values: dict[str, str],
+        *,
+        exclude: Collection[int] = frozenset(),
+    ) -> int:
         """Assign a repository serial number for a technote and update the
         template values.
 
         The following standard technote template values are updated:
 
         - ``serial_number``
+
+        Parameters
+        ----------
+        template_values
+            The template values, giving the GitHub organization and the
+            series. Updated with the assigned serial number.
+        exclude
+            Numbers ruled out during this creation, which are never
+            assigned even if no repository in the series has them.
+
+        Returns
+        -------
+        int
+            The assigned serial number.
         """
         org_name = template_values["github_org"]
         series = template_values["series"].lower()
@@ -904,47 +1256,46 @@ class TemplateService:
             series_numbers=series_numbers,
         )
 
-        new_number = self._propose_number([int(n) for n in series_numbers])
-        serial_number = f"{new_number:03d}"
-        repo_name = f"{series.lower()}-{serial_number}"
+        new_number = self._propose_number(series_numbers, exclude=exclude)
+        serial_number = _format_serial_number(new_number)
+        repo_name = _serial_repo_name(series, serial_number)
 
         self._logger.info(
-            "Selected new technote repo name", name=repo_name, org=org_name
+            "Selected new technote repo name",
+            name=repo_name,
+            org=org_name,
+            excluded_numbers=sorted(exclude),
         )
 
         # Update the template values. This relies on all technotes having
         # the same variables structure.
         template_values["serial_number"] = serial_number
+        return new_number
 
-    def _propose_number(self, series_numbers: list[int]) -> int:
-        """Propose a technote number given the list of available document
-        numbers.
+    def _propose_number(
+        self,
+        series_numbers: Collection[int],
+        *,
+        exclude: Collection[int] = frozenset(),
+    ) -> int:
+        """Propose a technote number given the numbers already in use.
 
-        This algorithm starts from 1, increments numbers by 1, and will fill in
-        any gaps in the numbering scheme.
+        The proposal is the lowest number, starting from 1, that is neither
+        in use nor excluded. This fills in any gap in the numbering scheme,
+        unless the number in the gap is excluded.
+
+        Parameters
+        ----------
+        series_numbers
+            The numbers of the existing documents in the series.
+        exclude
+            Numbers that must not be proposed, even to fill a gap.
         """
-        series_numbers.sort()
-
-        n_documents = len(series_numbers)
-
-        if n_documents == 0:
-            return 1
-
-        for i in range(n_documents):
-            serial_number = series_numbers[i]
-
-            if i == 0 and serial_number > 1:
-                return 1
-
-            if i + 1 == n_documents:
-                # it might be the next-highest number
-                return series_numbers[i] + 1
-
-            # check if the next number is missing
-            if series_numbers[i + 1] != serial_number + 1:
-                return serial_number + 1
-
-        raise RuntimeError("propose_number should not be in this state.")
+        unavailable = set(series_numbers) | set(exclude)
+        number = 1
+        while number in unavailable:
+            number += 1
+        return number
 
     def _render_project(
         self,
