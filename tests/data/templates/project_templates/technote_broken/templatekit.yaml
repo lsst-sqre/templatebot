@@ -1,0 +1,16 @@
+name: "Broken technote"
+group: "Testing"
+dialog_title: "Create a broken technote"
+dialog_fields:
+  - key: "title"
+    label: "Technote title"
+    hint: "Don't include the document's handle and avoid rst markup."
+    component: "text"
+  - label: "Series"
+    component: "select"
+    preset_options:
+      - label: "Test"
+        value: "test"
+        presets:
+          series: "TESTN"
+          github_org: "lsst-sqre-testing"

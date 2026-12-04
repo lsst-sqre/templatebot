@@ -18,7 +18,7 @@ from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.constants import TEMPLATE_VARIABLES_MODAL_CALLBACK_ID
 from templatebot.services.slackview import SlackViewService
-from templatebot.services.template import TemplateService
+from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorServiceError
 from templatebot.storage.repo import RepoManager
 from templatebot.storage.slack import SlackWebApiClient
@@ -692,3 +692,140 @@ async def test_abandoned_file_creation_is_reported(
     report = route.calls[-1].request.content.decode()
     assert "copyright" in report
     assert "file" in report
+
+
+async def submit_broken_technote(
+    github_client: FakeGitHubClient,
+    *,
+    alert_webhook: str | None = None,
+) -> None:
+    """Submit a technote modal for a template that cannot render."""
+    await submit_view(
+        template=ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / "technote_broken")
+        ),
+        github_client=github_client,
+        metadata=make_metadata(
+            template_name="technote_broken", template_type="project"
+        ),
+        modal_values={"title": "A broken technote", "Series": "test"},
+        alert_webhook=alert_webhook,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+async def test_broken_template_tells_the_user_it_is_at_fault(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A template that fails to render is a template bug, so the user hears
+    that nothing was created, that the template is at fault, and that
+    retrying will not help -- and that operators already know.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(TemplateRenderError):
+        await submit_broken_technote(
+            github_client, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "technote_broken" in report
+    assert "failed to render" in report
+    assert "No project was created" in report
+    assert "won't help" in report
+    assert "operators have been notified" in report
+    # The submitted modal values, dumped for the user to paste back later.
+    assert "A broken technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+async def test_broken_template_without_a_webhook_asks_for_a_report(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """With no alert webhook nobody has been notified, so the message must
+    not claim otherwise; it asks the user to report the problem instead.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with pytest.raises(TemplateRenderError):
+        await submit_broken_technote(FakeGitHubClient())
+
+    report = route.calls[-1].request.content.decode()
+    assert "failed to render" in report
+    assert "operators have been notified" not in report
+    assert "#dm-square" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+async def test_broken_template_alerts_the_operator_with_the_exception(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator gets the full abandoned-creation alert, with the render
+    error and the cookiecutter error under it, so the template can be fixed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(TemplateRenderError):
+        await submit_broken_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "Abandoned" in alert
+    assert "Exception" in alert
+    assert "TemplateRenderError" in alert
+    assert "TemplateSyntaxError" in alert
+    assert "technote_broken" in alert
+    assert CHANNEL_ID in alert
+    assert USER_ID in alert
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+async def test_broken_template_is_logged_as_an_abandoned_creation(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A broken template loses the submission like any other terminal
+    failure: it keeps the error-level marker and propagates for FastStream's
+    traceback, with the git ref from the modal reaching the render.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs, pytest.raises(TemplateRenderError) as exc:
+        await submit_broken_technote(FakeGitHubClient())
+
+    assert exc.value.template_name == "technote_broken"
+    assert exc.value.git_ref == "main"
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["log_level"] == "error"
+    assert markers[0]["error_type"] == "TemplateRenderError"
+    assert markers[0]["template"] == "technote_broken"
+    assert markers[0]["user"] == USER_ID

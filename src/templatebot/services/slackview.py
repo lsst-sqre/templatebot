@@ -36,7 +36,7 @@ from templatebot.storage.slack.variablesmodal import (
     TemplateVariablesModalMetadata,
 )
 
-from .template import TemplateService
+from .template import TemplateRenderError, TemplateService
 
 AUTHOR_LIST_URL = (
     "https://docs.google.com/spreadsheets/d/"
@@ -125,6 +125,7 @@ class SlackViewService:
             elif private_metadata.type == "project":
                 await self._template_service.create_project_from_template(
                     template=template,
+                    git_ref=private_metadata.git_ref,
                     modal_values=modal_values,
                     trigger_message_ts=private_metadata.trigger_message_ts,
                     trigger_channel_id=private_metadata.trigger_channel_id,
@@ -154,6 +155,21 @@ class SlackViewService:
                 metadata=private_metadata,
                 user_id=payload.user.id,
                 user_message=self._format_author_service_error_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except TemplateRenderError as e:
+            # The template itself is broken, which preflight found before
+            # anything was created. The user can't fix it and a retry renders
+            # the same broken template, so the message says so; the operator
+            # gets the full alert with the exception, since someone has to
+            # fix the template.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_template_render_error_message(
                     metadata=private_metadata, modal_values=modal_values
                 ),
             )
@@ -403,6 +419,38 @@ class SlackViewService:
             "saved, so please try again later. If it keeps happening, report "
             "it in #dm-square.\n\nHere are the values you submitted, so you "
             "can paste them back in when you try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _format_template_render_error_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a template that failed to render.
+
+        The fault is in the template, not in what the user submitted, so
+        the message says that retrying won't help. It only claims operators
+        were notified when an alert webhook is configured; otherwise it asks
+        the user to report the problem. The submitted values are handed back
+        for a retry once the template is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = f"The `{metadata.template_name}` template failed to render."
+        if self._slack_alert_client is not None:
+            follow_up = "The templatebot operators have been notified."
+        else:
+            follow_up = "Please report it in #dm-square so it can be fixed."
+        detail = (
+            f"{text}\n\nNo {noun} was created. The problem is in the "
+            "template itself, not in the values you entered, so trying "
+            f"again won't help until the template is fixed. {follow_up}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once the template is fixed:"
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),

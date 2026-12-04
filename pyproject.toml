@@ -145,6 +145,9 @@ target-version = "py314"
 "noxfile.py" = [
     "D100",  # No docstring for module
 ]
+"tests/data/**" = [
+    "INP001",  # cookiecutter hooks in test templates are scripts, not modules
+]
 
 [tool.ruff.lint.isort]
 known-first-party = ["templatebot", "tests"]
