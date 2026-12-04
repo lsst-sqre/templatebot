@@ -6,6 +6,7 @@ import json
 import shutil
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -14,18 +15,27 @@ import pytest
 import respx
 import structlog
 from cookiecutter.exceptions import FailedHookException
+from gidgethub import BadRequest
 from jinja2 import TemplateSyntaxError
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
+from rubin.repertoire import DiscoveryClient
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
 from templatebot.services.docsregistration import DocverseNotConfiguredError
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorNotFoundError
+from templatebot.storage.docverseclient import DocverseApiError, DocverseClient
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.slack import SlackWebApiClient
 from templatebot.templateannotation import TemplateAnnotationError
+from tests.support.docverse import (
+    DOCVERSE_API_URL,
+    REPERTOIRE_URL,
+    mock_discovery,
+    project_json,
+)
 
 CHANNEL_ID = "C12345678"
 MESSAGE_TS = "1234567890.123456"
@@ -45,6 +55,22 @@ OK = {"ok": True}
 TEMPLATES_DIR = Path(__file__).parent.parent / "data" / "templates"
 
 GIT_REF = "main"
+
+GAFAELFAWR_TOKEN = "gt-testing-token"
+
+DOCVERSE_MODAL_VALUES = {"title": "A Docverse technote", "Series": "test"}
+"""Modal values for the ``technote_docverse`` template."""
+
+DOCVERSE_SLUG = "testn-001"
+"""The repository name and Docverse slug ``technote_docverse`` gets."""
+
+DOCVERSE_REPO_URL = f"https://github.com/lsst-sqre-testing/{DOCVERSE_SLUG}"
+
+DOCVERSE_PROJECTS_URL = f"{DOCVERSE_API_URL}/orgs/rubin/projects"
+"""Where projects of the ``technote_docverse`` annotation's org are made."""
+
+DOCVERSE_PUBLISHED_URL = "https://testn-001.docs.example.org/"
+"""The published URL Docverse reports for the new project."""
 
 
 @dataclass(frozen=True)
@@ -86,9 +112,10 @@ BROKEN_TEMPLATE_CASES = [
 class FakeGitHubClient:
     """Stand-in for a gidgethub installation client.
 
-    Only the two calls the service makes are implemented: the
-    ``POST /orgs/{org}/repos`` behind `GitHubRepo.create_repo`, and the
-    paginated ``GET /orgs/{org}/repos`` listing that
+    Only the calls the service makes are implemented: the
+    ``POST /orgs/{org}/repos`` behind `GitHubRepo.create_repo`, the
+    ``PATCH /repos/{owner}/{repo}`` behind `GitHubRepo.update_homepage`, and
+    the paginated ``GET /orgs/{org}/repos`` listing that
     ``TemplateService._assign_technote_repo_serial`` walks.
     """
 
@@ -96,9 +123,12 @@ class FakeGitHubClient:
 
     def __init__(self) -> None:
         self.error: Exception | None = None
+        self.patch_error: Exception | None = None
         self.getiter_error: Exception | None = None
         self.repos: list[str] = []
         self.created: list[dict[str, Any]] = []
+        self.patched: list[dict[str, Any]] = []
+        self.steps: list[str] = []
 
     async def post(
         self, url: str, *, url_vars: dict[str, str], data: dict[str, Any]
@@ -106,8 +136,18 @@ class FakeGitHubClient:
         if self.error is not None:
             raise self.error
         self.created.append(data)
+        self.steps.append("create_repo")
         org = url_vars["org_name"]
         return {"html_url": f"https://github.com/{org}/{data['name']}"}
+
+    async def patch(
+        self, url: str, *, url_vars: dict[str, str], data: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.steps.append("update_homepage")
+        if self.patch_error is not None:
+            raise self.patch_error
+        self.patched.append({"url_vars": url_vars, "data": data})
+        return {}
 
     async def getiter(
         self, url: str, *, url_vars: dict[str, str]
@@ -143,6 +183,7 @@ class FakeGitClone:
         self.paths: list[Path] = []
         self.commits: list[str] = []
         self.pushes: list[str] = []
+        self.steps: list[str] = []
         self.repo = FakeGitPythonRepo()
 
     def init_repo(
@@ -162,6 +203,7 @@ class FakeGitClone:
         if self.push_error is not None:
             raise self.push_error
         self.pushes.append(remote_url)
+        self.steps.append("push")
 
 
 class FakeGitPythonRepo:
@@ -234,10 +276,31 @@ def renderer(monkeypatch: pytest.MonkeyPatch) -> FakeRenderer:
 
 
 def make_service(
-    http_client: httpx.AsyncClient, *, github_client: FakeGitHubClient
+    http_client: httpx.AsyncClient,
+    *,
+    github_client: FakeGitHubClient,
+    docverse: bool = False,
 ) -> TemplateService:
-    """Build a `TemplateService` wired to fakes for everything but Slack."""
+    """Build a `TemplateService` wired to fakes for everything but Slack.
+
+    With ``docverse`` the service can register projects with Docverse,
+    which it discovers through Repertoire at `REPERTOIRE_URL`. Without it,
+    the service is configured as if the Gafaelfawr token or
+    ``REPERTOIRE_BASE_URL`` were unset.
+    """
     logger = structlog.get_logger("templatebot")
+    docverse_client = (
+        DocverseClient(
+            http_client=http_client,
+            discovery_client=DiscoveryClient(
+                http_client, base_url=REPERTOIRE_URL
+            ),
+            token=SecretStr(GAFAELFAWR_TOKEN),
+            logger=logger,
+        )
+        if docverse
+        else None
+    )
     return TemplateService(
         logger=logger,
         http_client=http_client,
@@ -255,6 +318,7 @@ def make_service(
             http_client=http_client,
             logger=logger,
         ),
+        docverse_client=docverse_client,
     )
 
 
@@ -280,24 +344,77 @@ def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
     return route
 
 
+def mock_docverse(
+    respx_mock: respx.MockRouter,
+    *,
+    published_url: str | None = DOCVERSE_PUBLISHED_URL,
+    response: httpx.Response | None = None,
+    steps: list[str] | None = None,
+) -> respx.Route:
+    """Mock service discovery and Docverse's project creation for the
+    ``technote_docverse`` annotation's organization.
+
+    Parameters
+    ----------
+    respx_mock
+        The respx router.
+    published_url
+        The published URL of the created project's default edition.
+    response
+        A response to return instead of the created project.
+    steps
+        A step log to record the project creation in.
+
+    Returns
+    -------
+    respx.Route
+        The project creation route.
+    """
+    mock_discovery(respx_mock)
+
+    def create(request: httpx.Request) -> httpx.Response:
+        if steps is not None:
+            steps.append("create_docverse_project")
+        if response is not None:
+            return response
+        body = json.loads(request.content)
+        return httpx.Response(
+            201,
+            headers={"Location": f"{DOCVERSE_PROJECTS_URL}/{body['slug']}"},
+            json=project_json(
+                org="rubin",
+                slug=body["slug"],
+                title=body["title"],
+                owner=body["github"]["owner"],
+                published_url=published_url,
+            ),
+        )
+
+    return respx_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=create)
+
+
 async def create_project(
     *,
     github_client: FakeGitHubClient,
     modal_values: dict[str, str] | None,
     template: ProjectTemplate | str = "safir_fastapi_app",
     git_ref: str = GIT_REF,
+    docverse: bool = False,
 ) -> None:
     """Run ``create_project_from_template`` against the fakes.
 
     The template is either a `ProjectTemplate` or the name of one in the
-    test data's ``project_templates`` directory.
+    test data's ``project_templates`` directory. With ``docverse`` the
+    service is configured for Docverse registration, as in `make_service`.
     """
     if isinstance(template, str):
         template = ProjectTemplate(
             str(TEMPLATES_DIR / "project_templates" / template)
         )
     async with httpx.AsyncClient() as http_client:
-        service = make_service(http_client, github_client=github_client)
+        service = make_service(
+            http_client, github_client=github_client, docverse=docverse
+        )
         await service.create_project_from_template(
             template=template,
             git_ref=git_ref,
@@ -829,9 +946,10 @@ async def test_docverse_annotation_fails_preflight_as_not_configured(
     git_clone: FakeGitClone,
     renderer: FakeRenderer,
 ) -> None:
-    """A Docverse-annotated template can't be registered yet, so it fails in
-    preflight with nothing created, and without falling back to LTD Keeper
-    as its ``technote_*`` name would have.
+    """Without the Gafaelfawr token or ``REPERTOIRE_BASE_URL`` there is no
+    Docverse client, so a Docverse-annotated template fails in preflight
+    with nothing created, and without falling back to LTD Keeper as its
+    ``technote_*`` name would have.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -846,6 +964,8 @@ async def test_docverse_annotation_fails_preflight_as_not_configured(
 
     assert exc_info.value.template_name == "technote_docverse"
     assert "not configured" in str(exc_info.value)
+    assert "TEMPLATEBOT_GAFAELFAWR_TOKEN" in str(exc_info.value)
+    assert "REPERTOIRE_BASE_URL" in str(exc_info.value)
     assert github_client.created == []
     assert git_clone.pushes == []
     assert renderer.calls == []
@@ -1003,6 +1123,7 @@ async def test_unannotated_document_registers_with_ltd_as_before(
             "description": case.modal_values["title"],
         }
     ]
+    assert github_client.patched == []
     assert ltd_route.call_count == 1
     assert json.loads(ltd_route.calls[0].request.content) == {
         "title": case.modal_values["title"],
@@ -1040,3 +1161,391 @@ async def test_unannotated_non_document_gets_no_registration(
         "slack.com"
     }
     assert "Web page:" not in slack_route.calls[-1].request.content.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_template_creates_a_docverse_project(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A Docverse-annotated template's project is created in the annotated
+    organization, named and titled for the repository and bound to it, with
+    the annotated tracking mode for its default edition.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert docverse_route.call_count == 1
+    request = docverse_route.calls[0].request
+    assert request.headers["Authorization"] == f"Bearer {GAFAELFAWR_TOKEN}"
+    assert json.loads(request.content) == {
+        "slug": DOCVERSE_SLUG,
+        "title": "A Docverse technote",
+        "github": {"owner": "lsst-sqre-testing", "repo": DOCVERSE_SLUG},
+        "default_edition": {"tracking_mode": "git_ref"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_template_never_calls_ltd_keeper(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A Docverse-annotated technote is registered with Docverse only, even
+    though its ``technote_*`` name would register it with LTD Keeper.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert {call.request.url.host for call in respx_mock.calls} == {
+        "slack.com",
+        "roundtable.example.org",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_docverse_registration_steps_run_in_order(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """The repository is created first, then the Docverse project bound to
+    it, then the repository gets Docverse's published URL as its homepage,
+    and only then is the rendered tree pushed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    steps = github_client.steps
+    git_clone.steps = steps
+    mock_docverse(respx_mock, steps=steps)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert steps == [
+        "create_repo",
+        "create_docverse_project",
+        "update_homepage",
+        "push",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_published_url_is_the_homepage_and_web_page(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The repository is created without a homepage, then gets Docverse's
+    published URL, which is also the Slack reply's web page link.
+    """
+    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
+    assert "homepage" not in github_client.created[0]
+    assert github_client.patched == [
+        {
+            "url_vars": {"owner": "lsst-sqre-testing", "repo": DOCVERSE_SLUG},
+            "data": {"homepage": DOCVERSE_PUBLISHED_URL},
+        }
+    ]
+    reply = slack_route.calls[-1].request.content.decode()
+    assert "Web page:" in reply
+    assert DOCVERSE_PUBLISHED_URL in reply
+    assert DOCVERSE_REPO_URL in reply
+    assert "lsst.io" not in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_tracking_mode_is_sent_only_when_annotated(
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """Without ``tracking_mode`` in the annotation the request leaves out
+    the default edition, so the organization's default configuration
+    applies.
+    """
+    template_dir = tmp_path / "technote_docverse"
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "technote_docverse",
+        template_dir,
+    )
+    templatekit_yaml = template_dir / "templatekit.yaml"
+    annotation = templatekit_yaml.read_text()
+    assert "      tracking_mode: git_ref\n" in annotation
+    templatekit_yaml.write_text(
+        annotation.replace("      tracking_mode: git_ref\n", "")
+    )
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+
+    await create_project(
+        template=ProjectTemplate(str(template_dir)),
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert docverse_route.call_count == 1
+    body = json.loads(docverse_route.calls[0].request.content)
+    assert "default_edition" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_failed_homepage_update_does_not_fail_the_creation(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """The homepage is cosmetic: if GitHub rejects the update, the failure
+    is logged and the rendered tree is still pushed and reported.
+    """
+    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    github_client.patch_error = BadRequest(HTTPStatus.UNPROCESSABLE_ENTITY)
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert git_clone.pushes == [DOCVERSE_REPO_URL]
+    reply = slack_route.calls[-1].request.content.decode()
+    assert "Your new project is ready!" in reply
+    assert DOCVERSE_PUBLISHED_URL in reply
+    events = [
+        entry
+        for entry in logs
+        if entry["event"] == "github_homepage_update_failed"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["homepage"] == DOCVERSE_PUBLISHED_URL
+    assert events[0]["error_type"] == "BadRequest"
+    assert events[0]["docs_platform"] == "docverse"
+    assert events[0]["docverse_org"] == "rubin"
+    assert events[0]["github_repo"] == f"lsst-sqre-testing/{DOCVERSE_SLUG}"
+    assert not [
+        entry for entry in logs if entry["event"] == "github_homepage_updated"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_project_and_homepage_are_logged(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The Docverse project and the homepage update are structured events
+    naming the docs platform, the Docverse org and the repository.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    github_repo = f"lsst-sqre-testing/{DOCVERSE_SLUG}"
+    created = [
+        entry for entry in logs if entry["event"] == "docverse_project_created"
+    ]
+    assert len(created) == 1
+    assert created[0]["docs_platform"] == "docverse"
+    assert created[0]["docverse_org"] == "rubin"
+    assert created[0]["docverse_slug"] == DOCVERSE_SLUG
+    assert created[0]["published_url"] == DOCVERSE_PUBLISHED_URL
+    assert created[0]["github_repo"] == github_repo
+    updated = [
+        entry for entry in logs if entry["event"] == "github_homepage_updated"
+    ]
+    assert len(updated) == 1
+    assert updated[0]["homepage"] == DOCVERSE_PUBLISHED_URL
+    assert updated[0]["docs_platform"] == "docverse"
+    assert updated[0]["docverse_org"] == "rubin"
+    assert updated[0]["github_repo"] == github_repo
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_without_a_published_url_keeps_no_homepage(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """If Docverse reports no published URL, the repository keeps no
+    homepage and the reply says the web page is unavailable, rather than
+    failing a creation whose resources all exist.
+    """
+    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock, published_url=None)
+
+    await create_project(
+        template="technote_docverse",
+        github_client=github_client,
+        modal_values=DOCVERSE_MODAL_VALUES,
+        docverse=True,
+    )
+
+    assert github_client.steps == ["create_repo"]
+    reply = slack_route.calls[-1].request.content.decode()
+    assert "Web page:" in reply
+    assert "Unavailable" in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_docverse_missing_from_discovery_fails_preflight(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """If service discovery doesn't list Docverse, the creation stops in
+    preflight with a configuration error: the template was rendered, but
+    nothing was created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_discovery(respx_mock, docverse=False)
+    docverse_route = respx_mock.post(DOCVERSE_PROJECTS_URL)
+
+    with pytest.raises(DocverseNotConfiguredError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.template_name == "technote_docverse"
+    assert "docverse" in exc_info.value.reason
+    assert len(renderer.calls) == 1
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    assert docverse_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_docverse_slug_conflict_propagates_after_the_repository(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A 409 from Docverse is a typed error: it propagates after a single
+    request, without a retry, and nothing is pushed to the repository that
+    already exists.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(
+        respx_mock,
+        response=httpx.Response(
+            409,
+            json={
+                "detail": [
+                    {"msg": "Project already exists", "type": "conflict"}
+                ]
+            },
+        ),
+    )
+
+    with pytest.raises(DocverseApiError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.error_type == "conflict"
+    assert docverse_route.call_count == 1
+    assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
+    assert github_client.patched == []
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_invalid_docverse_project_fails_preflight(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A project Docverse would reject as invalid, such as one with a title
+    longer than Docverse allows, is found in preflight, before the
+    repository is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+
+    with pytest.raises(ValidationError):
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES | {"title": "x" * 300},
+            docverse=True,
+        )
+
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    assert docverse_route.call_count == 0

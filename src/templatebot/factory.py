@@ -5,6 +5,7 @@ from typing import Self
 
 import structlog
 from httpx import AsyncClient, Timeout
+from rubin.repertoire import DiscoveryClient, RepertoireUrlError
 from safir.slack.webhook import SlackWebhookClient
 from structlog.stdlib import BoundLogger
 
@@ -13,6 +14,7 @@ from templatebot.services.slackmessage import SlackMessageService
 from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import TemplateService
 from templatebot.services.templaterepo import TemplateRepoService
+from templatebot.storage.docverseclient import DocverseClient
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.repo import RepoManager
@@ -45,19 +47,37 @@ class ProcessContext:
     template repository clones.
     """
 
+    discovery_client: DiscoveryClient | None
+    """Repertoire service discovery client, or `None` if the
+    ``REPERTOIRE_BASE_URL`` environment variable is unset.
+
+    It is process-wide because it caches discovery results.
+    """
+
     @classmethod
     async def create(cls) -> Self:
         """Create a new process context."""
+        logger = structlog.get_logger(__name__)
         http_client = AsyncClient(
             timeout=Timeout(config.http_timeout, connect=CONNECT_TIMEOUT)
         )
         repo_manager = RepoManager(
             url=str(config.template_repo_url),
             cache_dir=config.template_cache_dir,
-            logger=structlog.get_logger(__name__),
+            logger=logger,
         )
+        try:
+            discovery_client: DiscoveryClient | None = DiscoveryClient(
+                http_client, logger=logger
+            )
+        except RepertoireUrlError:
+            discovery_client = None
 
-        return cls(http_client=http_client, repo_manager=repo_manager)
+        return cls(
+            http_client=http_client,
+            repo_manager=repo_manager,
+            discovery_client=discovery_client,
+        )
 
     async def aclose(self) -> None:
         """Close any resources held by the context."""
@@ -142,6 +162,29 @@ class Factory:
             logger=self._logger,
         )
 
+    def create_docverse_client(self) -> DocverseClient | None:
+        """Create a new Docverse client.
+
+        Returns
+        -------
+        DocverseClient or None
+            A client authenticated with the Gafaelfawr token that locates
+            Docverse through service discovery, or `None` if
+            `~templatebot.config.Config.gafaelfawr_token` or
+            ``REPERTOIRE_BASE_URL`` is unset. Docverse registration is
+            opt-in so that the app runs unchanged without them; the template
+            service then rejects Docverse-annotated templates in preflight.
+        """
+        discovery_client = self._process_context.discovery_client
+        if config.gafaelfawr_token is None or discovery_client is None:
+            return None
+        return DocverseClient(
+            http_client=self._process_context.http_client,
+            discovery_client=discovery_client,
+            token=config.gafaelfawr_token,
+            logger=self._logger,
+        )
+
     def create_slack_message_service(self) -> SlackMessageService:
         """Create a new Slack message handling service."""
         return SlackMessageService(
@@ -185,4 +228,5 @@ class Factory:
             http_client=self._process_context.http_client,
             github_client_factory=self.create_github_client_factory(),
             ltd_client=self.create_ltd_client(),
+            docverse_client=self.create_docverse_client(),
         )

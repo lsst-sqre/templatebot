@@ -37,6 +37,8 @@ dependencies = [
     "pylatexenc",
     "pyyaml",
     "uritemplate>=4.2.0",
+    "docverse>=1.0.0b5",
+    "rubin-repertoire>=3.1.0",
 ]
 dynamic = ["version"]
 

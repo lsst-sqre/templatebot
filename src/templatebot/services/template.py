@@ -11,6 +11,7 @@ from typing import Any
 
 from cookiecutter.exceptions import CookiecutterException
 from cookiecutter.main import cookiecutter
+from gidgethub import GitHubException
 from gidgethub.httpx import GitHubAPI
 from httpx import AsyncClient, HTTPError
 from jinja2 import TemplateError
@@ -18,6 +19,7 @@ from structlog.stdlib import BoundLogger
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.storage.authordb import AuthorDb
+from templatebot.storage.docverseclient import DocverseClient
 from templatebot.storage.gitclone import GitClone
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.githubrepo import GitHubRepo
@@ -41,9 +43,11 @@ from templatebot.templateannotation import (
 )
 
 from .docsregistration import (
+    CreatedRepository,
     DocsProject,
     DocsRegistrar,
     DocsSite,
+    DocverseDocsRegistrar,
     DocverseNotConfiguredError,
     LtdDocsRegistrar,
 )
@@ -119,7 +123,25 @@ class TemplateService:
 
     - Having a user configure a template through a Slack modal view
     - Rendering a template with user-provided values and running the
-      configuration of that repository and LSST the Docs services.
+      configuration of that repository and its documentation on LSST the
+      Docs or Docverse.
+
+    Parameters
+    ----------
+    logger
+        The logger.
+    http_client
+        The shared HTTP client.
+    slack_client
+        The Slack Web API client.
+    github_client_factory
+        The factory for GitHub App installation clients.
+    ltd_client
+        The LSST the Docs client.
+    docverse_client
+        The Docverse client, or `None` if this environment cannot register
+        projects with Docverse (no Gafaelfawr token or no service
+        discovery). Docverse-annotated templates then fail in preflight.
     """
 
     def __init__(
@@ -130,12 +152,14 @@ class TemplateService:
         slack_client: SlackWebApiClient,
         github_client_factory: GitHubAppClientFactory,
         ltd_client: LtdClient,
+        docverse_client: DocverseClient | None,
     ) -> None:
         self._logger = logger
         self._http_client = http_client
         self._slack_client = slack_client
         self._github_client_factory = github_client_factory
         self._ltd_client = ltd_client
+        self._docverse_client = docverse_client
 
     async def show_file_template_modal(
         self,
@@ -328,6 +352,9 @@ class TemplateService:
             Raised if the template registers its documentation with Docverse,
             which this environment cannot do. Nothing has been created when
             this is raised.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse rejects the project. The GitHub repository
+            exists when this is raised.
         templatebot.storage.authordb.AuthorNotFoundError
             Raised if the author database has no entry for the submitted
             author ID.
@@ -476,11 +503,13 @@ class TemplateService:
                 github_client=github_client,
                 logger=self._logger,
             )
-            github_repo_info = await github_repo.create_repo(
-                homepage=docs_registrar.repository_homepage(docs_project)
+            homepage = (
+                docs_registrar.repository_homepage(docs_project)
                 if docs_registrar is not None
-                else None,
-                description=github_description,
+                else None
+            )
+            github_repo_info = await github_repo.create_repo(
+                homepage=homepage, description=github_description
             )
             github_repo_url = github_repo_info["html_url"]
             if github_repo_url is None:
@@ -489,8 +518,28 @@ class TemplateService:
             docs_site: DocsSite | None = None
             if docs_registrar is not None:
                 docs_site = await docs_registrar.register(
-                    docs_project, github_repo_url=github_repo_url
+                    docs_project,
+                    repository=CreatedRepository(
+                        owner=github_owner,
+                        name=github_name,
+                        html_url=github_repo_url,
+                    ),
                 )
+                # A platform that only knows the published URL once the
+                # project is registered (Docverse) gets the repository's
+                # homepage now.
+                if (
+                    docs_site.published_url is not None
+                    and docs_site.published_url != homepage
+                ):
+                    await self._update_homepage(
+                        github_repo,
+                        homepage=docs_site.published_url,
+                        logger=self._logger.bind(
+                            **docs_registrar.log_context,
+                            github_repo=f"{github_owner}/{github_name}",
+                        ),
+                    )
 
             # The pushed tree must come from the same template values as the
             # repository that was created. Nothing changes them yet, but if
@@ -522,7 +571,9 @@ class TemplateService:
                     fields=[
                         SlackMrkdwnTextObject(text="*Web page:*"),
                         SlackMrkdwnTextObject(text="*Repository:*"),
-                        SlackMrkdwnTextObject(text=docs_site.published_url),
+                        SlackMrkdwnTextObject(
+                            text=docs_site.published_url or "Unavailable"
+                        ),
                         SlackMrkdwnTextObject(
                             text=github_repo_url or "Unavailable"
                         ),
@@ -595,7 +646,8 @@ class TemplateService:
         templatebot.templateannotation.TemplateAnnotationError
             Raised if the template's ``templatebot`` annotation is invalid.
         DocverseNotConfiguredError
-            Raised if the template registers with Docverse.
+            Raised if the template registers with Docverse and this
+            environment has no Docverse client.
         """
         logger = self._logger.bind(template=template.name, git_ref=git_ref)
         try:
@@ -615,8 +667,21 @@ class TemplateService:
                     logger=self._logger,
                 )
             case DocverseDocsSettings():
-                # Templatebot cannot register projects with Docverse yet.
-                raise DocverseNotConfiguredError(template_name=template.name)
+                if self._docverse_client is None:
+                    raise DocverseNotConfiguredError(
+                        template_name=template.name,
+                        reason=(
+                            "Docverse registration needs both "
+                            "TEMPLATEBOT_GAFAELFAWR_TOKEN and "
+                            "REPERTOIRE_BASE_URL to be set."
+                        ),
+                    )
+                registrar = DocverseDocsRegistrar(
+                    docverse_client=self._docverse_client,
+                    settings=settings,
+                    template_name=template.name,
+                    logger=self._logger,
+                )
             case None:
                 registrar = None
         logger.info(
@@ -624,6 +689,36 @@ class TemplateService:
             docs_platform=registrar.platform if registrar else None,
         )
         return registrar
+
+    async def _update_homepage(
+        self, github_repo: GitHubRepo, *, homepage: str, logger: BoundLogger
+    ) -> None:
+        """Set a repository's homepage, never failing the caller.
+
+        The homepage is cosmetic: the repository and its documentation
+        project already exist, so a failure is logged as a warning and the
+        creation carries on.
+
+        Parameters
+        ----------
+        github_repo
+            The repository to update.
+        homepage
+            The new homepage URL.
+        logger
+            The logger, bound with the docs registration and repository.
+        """
+        try:
+            await github_repo.update_homepage(homepage)
+        except (GitHubException, HTTPError) as e:
+            logger.warning(
+                "github_homepage_update_failed",
+                homepage=homepage,
+                error=str(e),
+                error_type=type(e).__name__,
+            )
+        else:
+            logger.info("github_homepage_updated", homepage=homepage)
 
     async def create_file_from_template(
         self,

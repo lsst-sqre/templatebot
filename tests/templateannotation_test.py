@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from docverse.models import TrackingMode
 from templatekit.repo import ProjectTemplate
 
 from templatebot.templateannotation import (
@@ -79,7 +80,7 @@ def test_docverse_annotation(tmp_path: Path) -> None:
     assert load_docs_settings(template) == DocverseDocsSettings(
         org="rubin",
         github_project_template="technote",
-        tracking_mode="git_ref",
+        tracking_mode=TrackingMode.git_ref,
     )
 
 
@@ -242,6 +243,18 @@ INVALID_ANNOTATIONS = [
             "      github_project_template: technote\n"
         ),
         id="missing-org",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      org: rubin\n"
+            "      github_project_template: technote\n"
+            "      tracking_mode: main\n"
+        ),
+        id="unknown-docverse-tracking-mode",
     ),
     pytest.param("templatebot: docverse\n", id="not-a-mapping"),
     pytest.param("templatebot:\n", id="empty-block"),
