@@ -45,6 +45,7 @@ def _fake_process_context(monkeypatch: pytest.MonkeyPatch) -> None:
         return ProcessContext(
             http_client=real.http_client,
             repo_manager=cast("RepoManager", FakeRepoManager(template)),
+            discovery_client=real.discovery_client,
         )
 
     monkeypatch.setattr(ProcessContext, "create", create_with_fake_repos)

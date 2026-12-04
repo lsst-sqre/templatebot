@@ -213,7 +213,8 @@ class Config(BaseSettings):
         title="HTTP timeout (seconds)",
         description=(
             "Timeout, in seconds, applied to every outbound request made "
-            "with the shared HTTP client (Slack, GitHub, and LSST the Docs). "
+            "with the shared HTTP client (Slack, GitHub, LSST the Docs, "
+            "Repertoire, and Docverse). "
             "The connection phase of a request uses its own fixed timeout; "
             "see `templatebot.factory.CONNECT_TIMEOUT`."
         ),
@@ -268,6 +269,19 @@ class Config(BaseSettings):
             "terminal failures, such as a project creation that was "
             "abandoned partway. When unset, operator alerting is disabled "
             "and those failures are only recorded in the logs."
+        ),
+    )
+
+    gafaelfawr_token: SecretStr | None = Field(
+        None,
+        title="Gafaelfawr token",
+        description=(
+            "Gafaelfawr token templatebot uses as a bearer token for the "
+            "Docverse API. Docverse registration also needs the "
+            "`REPERTOIRE_BASE_URL` environment variable for service "
+            "discovery. When either is unset, templatebot runs normally "
+            "but rejects templates that register their documentation with "
+            "Docverse before creating anything."
         ),
     )
 

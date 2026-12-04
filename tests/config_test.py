@@ -29,3 +29,15 @@ def test_slack_alert_webhook_from_env(
     webhook = Config().slack_alert_webhook
     assert webhook is not None
     assert webhook.get_secret_value() == "https://example.com/hook"
+
+
+def test_gafaelfawr_token_default() -> None:
+    """Docverse registration is optional, so the token is too."""
+    assert Config().gafaelfawr_token is None
+
+
+def test_gafaelfawr_token_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEMPLATEBOT_GAFAELFAWR_TOKEN", "gt-secret")
+    token = Config().gafaelfawr_token
+    assert token is not None
+    assert token.get_secret_value() == "gt-secret"

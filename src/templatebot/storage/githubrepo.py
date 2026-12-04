@@ -60,3 +60,24 @@ class GitHubRepo:
             url_vars={"org_name": self._owner},
             data=data,
         )
+
+    async def update_homepage(self, homepage: str) -> None:
+        """Set the homepage URL of the GitHub repository.
+
+        Parameters
+        ----------
+        homepage
+            The new homepage URL.
+
+        Raises
+        ------
+        gidgethub.GitHubException
+            Raised if GitHub rejects the update.
+        httpx.HTTPError
+            Raised if GitHub could not be reached.
+        """
+        await self._github_client.patch(
+            "/repos{/owner}{/repo}",
+            url_vars={"owner": self._owner, "repo": self._name},
+            data={"homepage": homepage},
+        )

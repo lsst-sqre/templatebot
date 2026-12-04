@@ -579,6 +579,20 @@ wheels = [
 ]
 
 [[package]]
+name = "docverse"
+version = "1.0.0b5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "click" },
+    { name = "httpx" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5f/e3/e4ddca5bc6cf23b85e9f68c7529e3b58159bf47f8b56ef0b0217396e88d9/docverse-1.0.0b5.tar.gz", hash = "sha256:68675fb83fb258a3cd74e9407a94bd26f5311de72799af722ba4a0550b984081", size = 101271, upload-time = "2026-11-09T18:54:08.554Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/f5/90b9d8b39b3b1636015de96a4ef3d9e6fa24c49f56e2dae03c15c7964d70/docverse-1.0.0b5-py3-none-any.whl", hash = "sha256:9eb975f2b6ee81821820fee9e44d3fd745e58b9bd53480ba7d57fe8a6661049c", size = 66700, upload-time = "2026-11-09T18:54:07.313Z" },
+]
+
+[[package]]
 name = "fast-depends"
 version = "3.0.11"
 source = { registry = "https://pypi.org/simple" }
@@ -1525,6 +1539,25 @@ wheels = [
 ]
 
 [[package]]
+name = "rubin-repertoire"
+version = "4.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "httpx2" },
+    { name = "jinja2" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "safir" },
+    { name = "structlog" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/99/ae/d1328667d0cf7e1c59436f720c0d9a45318db8682d7e50795387332acbd7/rubin_repertoire-4.0.0.tar.gz", hash = "sha256:6cb0fbc4cd1d21d8bcad75e575f8310a741bae4d2affd1e856294a74c1d86896", size = 23149, upload-time = "2026-12-07T21:55:13.098Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3e/7f/4a6ab7e086f73a766ecdeeabd472198f49a29ccacfcbd1d558257ed44766/rubin_repertoire-4.0.0-py3-none-any.whl", hash = "sha256:b862e31c999d19841e34e935897fdf3a8f262e496b0fe4b162b9d0e4cd1a4b80", size = 25644, upload-time = "2026-12-07T21:55:12.327Z" },
+]
+
+[[package]]
 name = "rubin-squarebot"
 version = "0.10.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1670,6 +1703,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cachetools" },
     { name = "cookiecutter" },
+    { name = "docverse" },
     { name = "fastapi" },
     { name = "faststream", extra = ["kafka"] },
     { name = "faststream-fastapi" },
@@ -1680,6 +1714,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "pylatexenc" },
     { name = "pyyaml" },
+    { name = "rubin-repertoire" },
     { name = "rubin-squarebot" },
     { name = "safir", extra = ["redis"] },
     { name = "templatekit" },
@@ -1718,6 +1753,7 @@ typing = [
 requires-dist = [
     { name = "cachetools" },
     { name = "cookiecutter", specifier = "<2.2" },
+    { name = "docverse", specifier = ">=1.0.0b5" },
     { name = "fastapi", specifier = ">=0.137.0,<1" },
     { name = "faststream", extras = ["kafka"], specifier = ">=0.7.3,<0.8" },
     { name = "faststream-fastapi", specifier = ">=1.2.1,<2" },
@@ -1728,6 +1764,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.11.0" },
     { name = "pylatexenc" },
     { name = "pyyaml" },
+    { name = "rubin-repertoire", specifier = ">=3.1.0" },
     { name = "rubin-squarebot", specifier = ">=0.10.0" },
     { name = "safir", extras = ["redis"], specifier = ">=16.0.0" },
     { name = "templatekit" },

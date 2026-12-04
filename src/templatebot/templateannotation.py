@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
+from docverse.models import TrackingMode
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from templatekit.repo import BaseTemplate
 
@@ -105,8 +106,9 @@ class DocverseDocsSettings(_AnnotationModel):
     from, which grants its upload workflow access to Docverse.
     """
 
-    tracking_mode: str | None = Field(default=None, min_length=1)
-    """The tracking mode of the project's default edition.
+    tracking_mode: TrackingMode | None = None
+    """The tracking mode of the project's default edition, one of Docverse's
+    tracking modes such as ``git_ref`` or ``lsst_doc``.
 
     When omitted, the organization's default edition configuration applies.
     """
