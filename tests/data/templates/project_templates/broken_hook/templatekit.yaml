@@ -1,0 +1,12 @@
+name: "Project with a failing hook"
+group: "Testing"
+dialog_title: "Create a project"
+dialog_fields:
+  - key: "name"
+    label: "Repository name"
+    hint: "Name of the Git repository."
+    component: "text"
+  - key: "github_org"
+    label: "GitHub organization"
+    hint: "The project will be created in this GitHub organization."
+    component: "select"

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -12,11 +14,13 @@ import httpx2
 import pytest
 import respx
 import structlog
+from cookiecutter.exceptions import FailedHookException
+from jinja2 import TemplateSyntaxError
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
-from templatebot.services.template import TemplateService
+from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorNotFoundError
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
@@ -38,6 +42,44 @@ MODAL_VALUES = {
 OK = {"ok": True}
 
 TEMPLATES_DIR = Path(__file__).parent.parent / "data" / "templates"
+
+GIT_REF = "main"
+
+
+@dataclass(frozen=True)
+class BrokenTemplateCase:
+    """A deliberately broken project template from the test data."""
+
+    template_name: str
+    """The template's name, which is its directory name."""
+
+    modal_values: dict[str, str]
+    """The modal values to submit for it."""
+
+    cause: type[Exception]
+    """The error cookiecutter raises rendering it."""
+
+
+BROKEN_TEMPLATE_CASES = [
+    # Registers with LSST the Docs by the legacy technote_* name rule.
+    pytest.param(
+        BrokenTemplateCase(
+            template_name="technote_broken",
+            modal_values={"title": "A broken technote", "Series": "test"},
+            cause=TemplateSyntaxError,
+        ),
+        id="ltd-registered-jinja-error",
+    ),
+    # Gets no documentation registration at all.
+    pytest.param(
+        BrokenTemplateCase(
+            template_name="broken_hook",
+            modal_values={"name": "brokenapp", "github_org": "lsst-sqre"},
+            cause=FailedHookException,
+        ),
+        id="no-docs-failing-hook",
+    ),
+]
 
 
 class FakeGitHubClient:
@@ -134,11 +176,16 @@ class FakeGitPythonRepo:
 
 
 class FakeRenderer:
-    """Stand in for cookiecutter with an empty project directory."""
+    """Stand in for cookiecutter with an empty project directory.
+
+    Every render is recorded, so a test can count them and match the
+    directory that was pushed to the render that produced it.
+    """
 
     def __init__(self) -> None:
         self.error: Exception | None = None
         self.calls: list[dict[str, Any]] = []
+        self.project_dirs: list[Path] = []
 
     def __call__(
         self,
@@ -154,6 +201,7 @@ class FakeRenderer:
             raise self.error
         project_dir = tmp_dir / "project"
         project_dir.mkdir()
+        self.project_dirs.append(project_dir)
         return project_dir
 
 
@@ -213,15 +261,23 @@ async def create_project(
     *,
     github_client: FakeGitHubClient,
     modal_values: dict[str, str] | None,
-    template_name: str = "safir_fastapi_app",
+    template: ProjectTemplate | str = "safir_fastapi_app",
+    git_ref: str = GIT_REF,
 ) -> None:
-    """Run ``create_project_from_template`` against the fakes."""
+    """Run ``create_project_from_template`` against the fakes.
+
+    The template is either a `ProjectTemplate` or the name of one in the
+    test data's ``project_templates`` directory.
+    """
+    if isinstance(template, str):
+        template = ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / template)
+        )
     async with httpx2.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
         await service.create_project_from_template(
-            template=ProjectTemplate(
-                str(TEMPLATES_DIR / "project_templates" / template_name)
-            ),
+            template=template,
+            git_ref=git_ref,
             modal_values=modal_values or dict(MODAL_VALUES),
             trigger_message_ts=MESSAGE_TS,
             trigger_channel_id=CHANNEL_ID,
@@ -504,6 +560,42 @@ def mock_ltd_keeper(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+@pytest.mark.parametrize("case", BROKEN_TEMPLATE_CASES)
+async def test_broken_template_fails_before_anything_is_created(
+    case: BrokenTemplateCase,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A template that cookiecutter cannot render is found in preflight,
+    while nothing exists yet: no GitHub repository, no LSST the Docs
+    product, and nothing pushed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with pytest.raises(TemplateRenderError) as exc_info:
+        await create_project(
+            template=case.template_name,
+            github_client=github_client,
+            modal_values=case.modal_values,
+        )
+
+    assert exc_info.value.template_name == case.template_name
+    assert exc_info.value.git_ref == GIT_REF
+    assert isinstance(exc_info.value.__cause__, case.cause)
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    # The opening status update is the only HTTP request: in particular,
+    # nothing reached LSST the Docs.
+    assert {call.request.url.host for call in respx_mock.calls} == {
+        "slack.com"
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 @pytest.mark.parametrize(
     "serial_number",
@@ -532,7 +624,7 @@ async def test_latex_lsstdoc_is_named_for_its_series_and_serial_number(
     await create_project(
         github_client=github_client,
         modal_values=LSSTDOC_MODAL_VALUES | {"serial_number": serial_number},
-        template_name="latex_lsstdoc",
+        template="latex_lsstdoc",
     )
 
     assert len(github_client.created) == 1
@@ -590,7 +682,7 @@ async def test_latex_lsstdoc_serial_number_must_be_a_number(
             github_client=github_client,
             modal_values=LSSTDOC_MODAL_VALUES
             | {"serial_number": serial_number},
-            template_name="latex_lsstdoc",
+            template="latex_lsstdoc",
         )
 
     assert github_client.created == []
@@ -599,3 +691,225 @@ async def test_latex_lsstdoc_serial_number_must_be_a_number(
     assert "keeper.lsst.codes" not in {
         call.request.url.host for call in httpx2_mock.calls
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_preflight_render_is_the_tree_that_is_pushed(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """On the success path the template is rendered exactly once, and the
+    pushed tree is that preflight render.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    await create_project(github_client=github_client, modal_values=None)
+
+    assert len(renderer.calls) == 1
+    assert renderer.calls[0]["template_values"]["name"] == "testapp"
+    assert git_clone.paths == renderer.project_dirs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_render_is_logged_with_template_and_git_ref(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+    git_clone: FakeGitClone,
+) -> None:
+    """A successful render is a structured event naming the template and the
+    git ref it came from.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs:
+        await create_project(
+            github_client=github_client,
+            modal_values=None,
+            git_ref="tickets/DM-00000",
+        )
+
+    events = [
+        entry
+        for entry in logs
+        if entry["event"] == "template_render_succeeded"
+    ]
+    assert len(events) == 1
+    assert events[0]["template"] == "safir_fastapi_app"
+    assert events[0]["git_ref"] == "tickets/DM-00000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
+async def test_render_failure_is_logged_with_template_and_git_ref(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A failed render is a structured event too, carrying the cookiecutter
+    error alongside the template and git ref.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs, pytest.raises(TemplateRenderError):
+        await create_project(
+            template="broken_hook",
+            github_client=github_client,
+            modal_values={"name": "brokenapp", "github_org": "lsst-sqre"},
+            git_ref="tickets/DM-00000",
+        )
+
+    events = [
+        entry for entry in logs if entry["event"] == "template_render_failed"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["template"] == "broken_hook"
+    assert events[0]["git_ref"] == "tickets/DM-00000"
+    assert events[0]["error_type"] == "FailedHookException"
+    assert not [
+        entry
+        for entry in logs
+        if entry["event"] == "template_render_succeeded"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_changed_template_values_force_a_rerender(
+    tmp_path: Path,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+) -> None:
+    """The guard before the push renders the template again when any
+    template value differs from the ones the tree was rendered from.
+    """
+    template = ProjectTemplate(
+        str(TEMPLATES_DIR / "project_templates" / "safir_fastapi_app")
+    )
+    template_values: dict[str, Any] = {
+        "name": "testapp",
+        "github_org": "lsst-sqre",
+    }
+    async with httpx.AsyncClient() as http_client:
+        service = make_service(http_client, github_client=github_client)
+        rendered = service._render_project(
+            template=template,
+            template_values=template_values,
+            git_ref=GIT_REF,
+            work_dir=tmp_path,
+        )
+
+        # Mutating the dictionary in place, as a name retry would, must not
+        # leak into the values kept with the earlier render.
+        template_values["name"] = "testapp2"
+        current = service._rerender_if_stale(
+            rendered,
+            template=template,
+            template_values=template_values,
+            git_ref=GIT_REF,
+            work_dir=tmp_path,
+        )
+
+    assert len(renderer.calls) == 2
+    assert renderer.calls[-1]["template_values"]["name"] == "testapp2"
+    assert current.template_values == template_values
+    assert current.project_dir == renderer.project_dirs[-1]
+    assert current.project_dir != rendered.project_dir
+    assert rendered.template_values["name"] == "testapp"
+
+
+@pytest.mark.asyncio
+async def test_unchanged_template_values_reuse_the_render(
+    tmp_path: Path,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+) -> None:
+    """With the template values unchanged since the render, the guard hands
+    back that render rather than rendering again.
+    """
+    template = ProjectTemplate(
+        str(TEMPLATES_DIR / "project_templates" / "safir_fastapi_app")
+    )
+    template_values: dict[str, Any] = {
+        "name": "testapp",
+        "github_org": "lsst-sqre",
+    }
+    async with httpx.AsyncClient() as http_client:
+        service = make_service(http_client, github_client=github_client)
+        rendered = service._render_project(
+            template=template,
+            template_values=template_values,
+            git_ref=GIT_REF,
+            work_dir=tmp_path,
+        )
+        current = service._rerender_if_stale(
+            rendered,
+            template=template,
+            template_values=dict(template_values),
+            git_ref=GIT_REF,
+            work_dir=tmp_path,
+        )
+
+    assert current is rendered
+    assert len(renderer.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_latex_template_gets_the_texmf_submodule_after_first_push(
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A LaTeX template's repository gets the preflight render as its first
+    commit, then the lsst-texmf submodule as a second commit and push.
+    """
+    # technote_latex is a LaTeX template that registers with LSST the Docs.
+    # The technote_rst test data has every variable the technote path reads.
+    template_dir = tmp_path / "technote_latex"
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "technote_rst", template_dir
+    )
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    product_url = "https://keeper.lsst.codes/products/testn-001"
+    respx_mock.get("https://keeper.lsst.codes/token").mock(
+        return_value=httpx.Response(200, json={"token": "ltd-token"})
+    )
+    respx_mock.post("https://keeper.lsst.codes/products/").mock(
+        return_value=httpx.Response(201, headers={"Location": product_url})
+    )
+    respx_mock.get(product_url).mock(
+        return_value=httpx.Response(200, json={"slug": "testn-001"})
+    )
+
+    await create_project(
+        template=ProjectTemplate(str(template_dir)),
+        github_client=github_client,
+        modal_values={
+            "title": "A LaTeX technote",
+            "description": "Testing the submodule.",
+            "Series": "test",
+        },
+    )
+
+    repo_url = "https://github.com/lsst-sqre-testing/testn-001"
+    assert git_clone.paths == renderer.project_dirs
+    assert git_clone.commits == ["Initial commit", "Add lsst-texmf submodule"]
+    assert git_clone.pushes == [repo_url, repo_url]
+    assert [module["url"] for module in git_clone.repo.submodules] == [
+        "https://github.com/lsst/lsst-texmf.git"
+    ]

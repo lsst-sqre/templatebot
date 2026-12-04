@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
+from cookiecutter.exceptions import CookiecutterException
 from cookiecutter.main import cookiecutter
+from gidgethub.httpx import GitHubAPI
 from httpx2 import AsyncClient, HTTPError
+from jinja2 import TemplateError
 from structlog.stdlib import BoundLogger
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
@@ -29,7 +34,56 @@ from templatebot.storage.slack.blockkit import (
 )
 from templatebot.storage.slack.variablesmodal import TemplateVariablesModal
 
-__all__ = ["TemplateService"]
+__all__ = ["RenderedProject", "TemplateRenderError", "TemplateService"]
+
+
+class TemplateRenderError(Exception):
+    """Raised when cookiecutter cannot render a project template.
+
+    A render fails on a Jinja error, a failing cookiecutter hook, or a
+    variable the template uses but does not define. Every one of those is a
+    bug in the template rather than in the values the user submitted, so
+    retrying the same request cannot succeed.
+
+    Parameters
+    ----------
+    template_name
+        The name of the template that failed to render.
+    git_ref
+        The git ref of the templates repository the template came from.
+    cause
+        The error cookiecutter or Jinja raised. Its type and message are
+        part of this error's message, so an operator alert shows them.
+    """
+
+    def __init__(
+        self, *, template_name: str, git_ref: str, cause: Exception
+    ) -> None:
+        self.template_name = template_name
+        self.git_ref = git_ref
+        super().__init__(
+            f"The {template_name} template (git ref {git_ref}) failed to "
+            f"render: {type(cause).__name__}: {cause}"
+        )
+
+
+@dataclass(frozen=True)
+class RenderedProject:
+    """A project template rendered into a local directory.
+
+    The rendered tree is kept with the template values it was rendered from,
+    so that what is pushed can always be checked against the values the
+    repository was created with.
+    """
+
+    project_dir: Path
+    """The rendered project, in a directory of its own."""
+
+    template_values: dict[str, Any]
+    """A private copy of the template values the project was rendered from.
+
+    The repository name is derived from these values, so they cover it too.
+    """
 
 
 LATEX_TEMPLATES = (
@@ -223,11 +277,42 @@ class TemplateService:
         self,
         *,
         template: ProjectTemplate,
+        git_ref: str,
         modal_values: dict[str, str],
         trigger_message_ts: str | None,
         trigger_channel_id: str | None,
     ) -> None:
-        """Create a GitHub repository and set up a project from a template."""
+        """Create a GitHub repository and set up a project from a template.
+
+        The template is rendered in preflight, after the submitted values
+        are turned into template variables and before anything is created,
+        so a broken template costs nothing. That same render is what gets
+        pushed once the repository exists.
+
+        Parameters
+        ----------
+        template
+            The project template to create the project from.
+        git_ref
+            The git ref of the templates repository the template came from.
+        modal_values
+            The values the user submitted in the template's Slack modal.
+        trigger_message_ts
+            The timestamp of the Slack message to update with progress.
+        trigger_channel_id
+            The channel holding the Slack message to update with progress.
+
+        Raises
+        ------
+        TemplateRenderError
+            Raised if the template fails to render. Nothing has been created
+            when this is raised.
+        templatebot.storage.authordb.AuthorNotFoundError
+            Raised if the author database has no entry for the submitted
+            author ID.
+        templatebot.storage.authordb.AuthorServiceError
+            Raised if the author database could not be consulted.
+        """
         await self._post_status_update(
             channel_id=trigger_channel_id,
             message_ts=trigger_message_ts,
@@ -338,67 +423,75 @@ class TemplateService:
             elif "description" in template_values:
                 github_description = template_values["description"]
 
-        # Create the repository on GitHub
-        f = self._github_client_factory
-        github_client = await f.create_installation_client_for_org(
-            github_owner
-        )
-        github_repo = GitHubRepo(
-            owner=github_owner,
-            name=github_name,
-            github_client=github_client,
-            logger=self._logger,
-        )
-        github_repo_info = await github_repo.create_repo(
-            homepage=github_homepage_url,
-            description=github_description,
-        )
-        github_repo_url = github_repo_info["html_url"]
-
-        if (
-            ltd_slug is not None
-            and ltd_title is not None
-            and github_repo_url is not None
-        ):
-            ltd_info = await self._ltd_client.register_ltd_product(
-                slug=ltd_slug,
-                title=ltd_title,
-                github_repo=github_repo_url,
-                main_mode="lsst_doc"
-                if template.name in ("latex_lsstdoc", "test_report")
-                else "git_refs",
-            )
-            self._logger.info(
-                "Registered project on LSST the Docs", ltd_info=ltd_info
-            )
-
-        if github_repo_url is None:
-            raise RuntimeError("No GitHub repository URL was created.")
-
-        # Render the template
+        # The rendered tree lives in this directory from the preflight render
+        # until it has been pushed.
         with TemporaryDirectory() as tmp_dir:
-            project_dir = self._render_template(
+            work_dir = Path(tmp_dir)
+
+            # Preflight: render the template before anything is created, so a
+            # broken template stops the creation while nothing exists yet.
+            # A failure raises TemplateRenderError, which propagates to the
+            # view service's seam: that seam owns the user-facing message.
+            rendered = self._render_project(
                 template=template,
                 template_values=template_values,
-                tmp_dir=Path(tmp_dir),
+                git_ref=git_ref,
+                work_dir=work_dir,
             )
-            git_repo = GitClone.init_repo(
-                path=project_dir, github_client=github_client
-            )
-            git_repo.commit("Initial commit")
-            git_repo.push(remote_url=github_repo_url, branch="main")
 
-            if template.name in LATEX_TEMPLATES:
-                # Add the https://github.com/lsst/lsst-texmf repository as a
-                # submodule and push it to the repository.
-                git_repo.repo.create_submodule(
-                    name="lsst-texmf",
-                    path="lsst-texmf",
-                    url="https://github.com/lsst/lsst-texmf.git",
-                    branch="main",
+            # Create the repository on GitHub
+            f = self._github_client_factory
+            github_client = await f.create_installation_client_for_org(
+                github_owner
+            )
+            github_repo = GitHubRepo(
+                owner=github_owner,
+                name=github_name,
+                github_client=github_client,
+                logger=self._logger,
+            )
+            github_repo_info = await github_repo.create_repo(
+                homepage=github_homepage_url,
+                description=github_description,
+            )
+            github_repo_url = github_repo_info["html_url"]
+
+            if (
+                ltd_slug is not None
+                and ltd_title is not None
+                and github_repo_url is not None
+            ):
+                ltd_info = await self._ltd_client.register_ltd_product(
+                    slug=ltd_slug,
+                    title=ltd_title,
+                    github_repo=github_repo_url,
+                    main_mode="lsst_doc"
+                    if template.name in ("latex_lsstdoc", "test_report")
+                    else "git_refs",
                 )
-                git_repo.commit("Add lsst-texmf submodule")
-                git_repo.push(remote_url=github_repo_url, branch="main")
+                self._logger.info(
+                    "Registered project on LSST the Docs", ltd_info=ltd_info
+                )
+
+            if github_repo_url is None:
+                raise RuntimeError("No GitHub repository URL was created.")
+
+            # The pushed tree must come from the same template values as the
+            # repository that was created. Nothing changes them yet, but if
+            # anything ever does, this renders the template again first.
+            rendered = self._rerender_if_stale(
+                rendered,
+                template=template,
+                template_values=template_values,
+                git_ref=git_ref,
+                work_dir=work_dir,
+            )
+            self._push_project(
+                rendered=rendered,
+                template=template,
+                github_client=github_client,
+                github_repo_url=github_repo_url,
+            )
 
         # Update the Slack message with the rendered project details
         reply_blocks: list[SlackBlock] = []
@@ -646,6 +739,160 @@ class TemplateService:
                 return serial_number + 1
 
         raise RuntimeError("propose_number should not be in this state.")
+
+    def _render_project(
+        self,
+        *,
+        template: ProjectTemplate,
+        template_values: dict[str, Any],
+        git_ref: str,
+        work_dir: Path,
+    ) -> RenderedProject:
+        """Render a project template into a fresh directory and keep the
+        values it was rendered from.
+
+        Parameters
+        ----------
+        template
+            The project template to render.
+        template_values
+            The cookiecutter template variables to render with. The returned
+            `RenderedProject` keeps its own copy, so later changes to this
+            dictionary show up as a difference rather than leaking in.
+        git_ref
+            The git ref of the templates repository, for logging and errors.
+        work_dir
+            A directory that outlives the render. Each render gets a new,
+            empty subdirectory of it, so a second render never mixes with the
+            files of an earlier one.
+
+        Returns
+        -------
+        RenderedProject
+            The rendered project and the values it was rendered from.
+
+        Raises
+        ------
+        TemplateRenderError
+            Raised if cookiecutter cannot render the template: a Jinja error,
+            a failing hook, or an undefined variable.
+        """
+        logger = self._logger.bind(template=template.name, git_ref=git_ref)
+        values = copy.deepcopy(template_values)
+        render_dir = Path(mkdtemp(prefix="render-", dir=work_dir))
+        try:
+            project_dir = self._render_template(
+                template=template,
+                template_values=copy.deepcopy(values),
+                tmp_dir=render_dir,
+            )
+        except (CookiecutterException, TemplateError) as e:
+            # Warning rather than error: the view service's seam logs the
+            # abandoned creation itself at error level, and FastStream logs
+            # the traceback of the re-raised error.
+            logger.warning(
+                "template_render_failed",
+                error=str(e),
+                error_type=type(e).__name__,
+            )
+            raise TemplateRenderError(
+                template_name=template.name, git_ref=git_ref, cause=e
+            ) from e
+        logger.info("template_render_succeeded", project_dir=str(project_dir))
+        return RenderedProject(project_dir=project_dir, template_values=values)
+
+    def _rerender_if_stale(
+        self,
+        rendered: RenderedProject,
+        *,
+        template: ProjectTemplate,
+        template_values: dict[str, Any],
+        git_ref: str,
+        work_dir: Path,
+    ) -> RenderedProject:
+        """Guarantee a rendered project matches the current template values.
+
+        This is the guard on the invariant that the pushed content is always
+        rendered from the same template values as the created repository.
+        Normally the values have not changed since the preflight render and
+        that render is returned as is.
+
+        Parameters
+        ----------
+        rendered
+            The project rendered earlier, with the values it was rendered
+            from.
+        template
+            The project template, should it need rendering again.
+        template_values
+            The template values the repository was created with.
+        git_ref
+            The git ref of the templates repository, for logging and errors.
+        work_dir
+            The directory holding renders, as for `_render_project`.
+
+        Returns
+        -------
+        RenderedProject
+            ``rendered`` itself if its values match ``template_values``,
+            otherwise a new render from ``template_values``.
+
+        Raises
+        ------
+        TemplateRenderError
+            Raised if the template has to be rendered again and that render
+            fails.
+        """
+        if rendered.template_values == template_values:
+            return rendered
+        changed = sorted(
+            key
+            for key in rendered.template_values.keys() | template_values.keys()
+            if rendered.template_values.get(key) != template_values.get(key)
+        )
+        self._logger.info(
+            "template_values_changed_since_render",
+            template=template.name,
+            git_ref=git_ref,
+            changed_keys=changed,
+        )
+        return self._render_project(
+            template=template,
+            template_values=template_values,
+            git_ref=git_ref,
+            work_dir=work_dir,
+        )
+
+    def _push_project(
+        self,
+        *,
+        rendered: RenderedProject,
+        template: ProjectTemplate,
+        github_client: GitHubAPI,
+        github_repo_url: str,
+    ) -> None:
+        """Commit a rendered project and push it to its new repository.
+
+        LaTeX templates then get the lsst-texmf submodule as a second commit
+        and push, since adding it needs the network and a git remote.
+        """
+        git_repo = GitClone.init_repo(
+            path=rendered.project_dir, github_client=github_client
+        )
+        git_repo.commit("Initial commit")
+        git_repo.push(remote_url=github_repo_url, branch="main")
+
+        if template.name in LATEX_TEMPLATES:
+            # Add the https://github.com/lsst/lsst-texmf repository as a
+            # submodule and push it to the repository.
+            git_repo.repo.create_submodule(
+                name="lsst-texmf",
+                path="lsst-texmf",
+                url="https://github.com/lsst/lsst-texmf.git",
+                branch="main",
+            )
+            git_repo.commit("Add lsst-texmf submodule")
+            git_repo.push(remote_url=github_repo_url, branch="main")
 
     def _render_template(
         self,
