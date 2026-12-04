@@ -1,0 +1,5 @@
+{
+  "name": "example",
+  "title": "Document Title",
+  "github_org": ["lsst-sqre", "lsst-sqre-testing"]
+}

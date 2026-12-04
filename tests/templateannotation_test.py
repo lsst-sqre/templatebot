@@ -1,0 +1,265 @@
+"""Tests for the templatebot annotation in a template's templatekit.yaml."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+from templatekit.repo import ProjectTemplate
+
+from templatebot.templateannotation import (
+    DocverseDocsSettings,
+    LtdDocsSettings,
+    TemplateAnnotationError,
+    load_docs_settings,
+)
+
+TEMPLATES_DIR = Path(__file__).parent / "data" / "templates"
+
+
+def make_template(
+    tmp_path: Path, *, name: str, annotation: str | None = None
+) -> ProjectTemplate:
+    """Copy a plain project template under a new name, optionally appending a
+    top-level ``templatebot:`` block to its templatekit.yaml.
+
+    The template's name is its directory name, which is what the legacy name
+    rules look at.
+    """
+    template_dir = tmp_path / name
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "safir_fastapi_app", template_dir
+    )
+    if annotation is not None:
+        templatekit_yaml = template_dir / "templatekit.yaml"
+        templatekit_yaml.write_text(
+            templatekit_yaml.read_text() + "\n" + annotation
+        )
+    return ProjectTemplate(str(template_dir))
+
+
+def test_ltd_annotation(tmp_path: Path) -> None:
+    """An ``ltd`` block resolves to LTD Keeper settings with its main mode."""
+    template = make_template(
+        tmp_path,
+        name="some_document",
+        annotation=(
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: ltd\n"
+            "    ltd:\n"
+            "      main_mode: lsst_doc\n"
+        ),
+    )
+
+    assert load_docs_settings(template) == LtdDocsSettings(
+        main_mode="lsst_doc"
+    )
+
+
+def test_docverse_annotation(tmp_path: Path) -> None:
+    """A ``docverse`` block resolves to Docverse settings, carrying the
+    organization, the Gafaelfawr project template and the tracking mode.
+    """
+    template = make_template(
+        tmp_path,
+        name="some_document",
+        annotation=(
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      org: rubin\n"
+            "      github_project_template: technote\n"
+            "      tracking_mode: git_ref\n"
+        ),
+    )
+
+    assert load_docs_settings(template) == DocverseDocsSettings(
+        org="rubin",
+        github_project_template="technote",
+        tracking_mode="git_ref",
+    )
+
+
+def test_docverse_tracking_mode_is_optional(tmp_path: Path) -> None:
+    """Without ``tracking_mode`` the organization's default edition
+    configuration applies, so the setting resolves to `None`.
+    """
+    template = make_template(
+        tmp_path,
+        name="some_document",
+        annotation=(
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      org: rubin\n"
+            "      github_project_template: technote\n"
+        ),
+    )
+
+    settings = load_docs_settings(template)
+
+    assert isinstance(settings, DocverseDocsSettings)
+    assert settings.tracking_mode is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("technote_rst", LtdDocsSettings(main_mode="git_refs")),
+        ("technote_md", LtdDocsSettings(main_mode="git_refs")),
+        ("technote_aastex", LtdDocsSettings(main_mode="git_refs")),
+        ("latex_lsstdoc", LtdDocsSettings(main_mode="lsst_doc")),
+        ("test_report", LtdDocsSettings(main_mode="lsst_doc")),
+        ("safir_fastapi_app", None),
+        ("stack_package", None),
+    ],
+)
+def test_unannotated_template_falls_back_to_name_rules(
+    tmp_path: Path, name: str, expected: LtdDocsSettings | None
+) -> None:
+    """Without an annotation the legacy name rules apply: ``technote_*``
+    registers with LTD Keeper in ``git_refs`` mode, ``latex_lsstdoc`` and
+    ``test_report`` in ``lsst_doc`` mode, and nothing else is registered.
+    """
+    template = make_template(tmp_path, name=name)
+
+    assert load_docs_settings(template) == expected
+
+
+def test_templatebot_block_without_docs_falls_back(tmp_path: Path) -> None:
+    """A ``templatebot`` block with no ``docs`` key still leaves the decision
+    to the legacy name rules.
+    """
+    template = make_template(
+        tmp_path, name="technote_rst", annotation="templatebot: {}\n"
+    )
+
+    assert load_docs_settings(template) == LtdDocsSettings(
+        main_mode="git_refs"
+    )
+
+
+def test_annotation_overrides_name_rules(tmp_path: Path) -> None:
+    """An annotation is the template's own declaration, so it wins over the
+    name rule a ``technote_*`` template would otherwise get.
+    """
+    template = make_template(
+        tmp_path,
+        name="technote_rst",
+        annotation=(
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      org: rubin\n"
+            "      github_project_template: technote\n"
+        ),
+    )
+
+    assert isinstance(load_docs_settings(template), DocverseDocsSettings)
+
+
+INVALID_ANNOTATIONS = [
+    pytest.param(
+        "templatebot:\n  docs:\n    platform: hugo\n    hugo: {}\n",
+        id="unknown-platform",
+    ),
+    pytest.param(
+        "templatebot:\n  docs:\n    ltd:\n      main_mode: git_refs\n",
+        id="missing-platform",
+    ),
+    pytest.param(
+        "templatebot:\n  docs:\n    platform: ltd\n",
+        id="missing-ltd-block",
+    ),
+    pytest.param(
+        "templatebot:\n  docs:\n    platform: docverse\n",
+        id="missing-docverse-block",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: ltd\n"
+            "    docverse:\n"
+            "      org: rubin\n"
+            "      github_project_template: technote\n"
+        ),
+        id="block-for-the-other-platform",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: ltd\n"
+            "    ltd:\n"
+            "      main_mode: git_refs\n"
+            "      mainmode: lsst_doc\n"
+        ),
+        id="misspelled-key",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  doc:\n"
+            "    platform: ltd\n"
+            "    ltd:\n"
+            "      main_mode: git_refs\n"
+        ),
+        id="unknown-top-level-key",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: ltd\n"
+            "    ltd:\n"
+            "      main_mode: git_ref\n"
+        ),
+        id="unknown-ltd-main-mode",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      org: 42\n"
+            "      github_project_template: technote\n"
+        ),
+        id="mistyped-org",
+    ),
+    pytest.param(
+        (
+            "templatebot:\n"
+            "  docs:\n"
+            "    platform: docverse\n"
+            "    docverse:\n"
+            "      github_project_template: technote\n"
+        ),
+        id="missing-org",
+    ),
+    pytest.param("templatebot: docverse\n", id="not-a-mapping"),
+    pytest.param("templatebot:\n", id="empty-block"),
+]
+
+
+@pytest.mark.parametrize("annotation", INVALID_ANNOTATIONS)
+def test_invalid_annotation_raises(tmp_path: Path, annotation: str) -> None:
+    """An invalid ``templatebot`` block is a typed error naming the template,
+    rather than a silent fallback to the name rules.
+    """
+    template = make_template(
+        tmp_path, name="technote_rst", annotation=annotation
+    )
+
+    with pytest.raises(TemplateAnnotationError) as exc_info:
+        load_docs_settings(template)
+
+    assert exc_info.value.template_name == "technote_rst"
+    assert "technote_rst" in str(exc_info.value)
+    assert "templatebot" in str(exc_info.value)

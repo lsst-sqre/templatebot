@@ -1,0 +1,30 @@
+name: "Docverse technote"
+group: "Testing"
+dialog_title: "Create a technote"
+dialog_fields:
+  - key: "title"
+    label: "Technote title"
+    hint: "Don't include the document's handle and avoid rst markup."
+    component: "text"
+  - key: "description"
+    label: "Abstract or description"
+    hint: "You can use reStructuredText here."
+    component: "textarea"
+  - label: "Series"
+    component: "select"
+    preset_options:
+      - label: "Test"
+        value: "test"
+        presets:
+          series: "TESTN"
+          github_org: "lsst-sqre-testing"
+
+# The technote_* name would register with LSST the Docs; the annotation
+# registers it with Docverse instead.
+templatebot:
+  docs:
+    platform: docverse
+    docverse:
+      org: rubin
+      github_project_template: technote
+      tracking_mode: git_ref
