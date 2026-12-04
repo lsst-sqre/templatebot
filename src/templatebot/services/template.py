@@ -43,6 +43,7 @@ from templatebot.templateannotation import (
     load_docs_settings,
 )
 
+from .creationprogress import CreationProgress, CreationStep
 from .docsregistration import (
     CreatedRepository,
     DocsProject,
@@ -375,16 +376,14 @@ class TemplateService:
             Raised if the new project's slug is already taken in the
             template's Docverse organization, even by a soft-deleted
             project. Nothing has been created when this is raised.
-        templatebot.storage.gafaelfawrclient.GafaelfawrApiError
-            Raised if Gafaelfawr rejects the repository's GitHub project. The
-            GitHub repository exists when this is raised.
-        templatebot.services.docsregistration.GitHubProjectMismatchError
-            Raised if the Gafaelfawr GitHub project trusts a different
-            repository than the one GitHub created. The GitHub repository
-            and the Gafaelfawr project exist when this is raised.
-        templatebot.storage.docverseclient.DocverseApiError
-            Raised if Docverse rejects the project. The GitHub repository
-            and the Gafaelfawr project exist when this is raised.
+        templatebot.services.creationprogress.ProjectCreationError
+            Raised if any step fails once the GitHub repository exists:
+            documentation registration (Gafaelfawr, Docverse or LTD Keeper),
+            the homepage update, or the push. It names the failed step and
+            everything created before it, and chains the step's error, such
+            as a `~templatebot.storage.gafaelfawrclient.GafaelfawrApiError`
+            or a `~templatebot.storage.docverseclient.DocverseApiError`.
+            Nothing is rolled back.
         templatebot.storage.authordb.AuthorNotFoundError
             Raised if the author database has no entry for the submitted
             author ID.
@@ -543,6 +542,11 @@ class TemplateService:
             if github_repo_url is None:
                 raise RuntimeError("No GitHub repository URL was created.")
 
+            # From here on the repository exists, and nothing is rolled
+            # back. Each remaining step runs as a step of this progress, so
+            # a failure raises ProjectCreationError naming the step and
+            # everything created before it.
+            progress = CreationProgress(github_repo_url=github_repo_url)
             docs_site: DocsSite | None = None
             if docs_registrar is not None:
                 docs_site = await docs_registrar.register(
@@ -555,6 +559,7 @@ class TemplateService:
                         owner_id=github_repo_info["owner"]["id"],
                     ),
                     user_id=user_id,
+                    progress=progress,
                 )
                 # A platform that only knows the published URL once the
                 # project is registered (Docverse) gets the repository's
@@ -563,31 +568,34 @@ class TemplateService:
                     docs_site.published_url is not None
                     and docs_site.published_url != homepage
                 ):
-                    await self._update_homepage(
-                        github_repo,
-                        homepage=docs_site.published_url,
-                        logger=self._logger.bind(
-                            **docs_registrar.log_context,
-                            github_repo=f"{github_owner}/{github_name}",
-                        ),
-                    )
+                    with progress.step(CreationStep.update_homepage):
+                        await self._update_homepage(
+                            github_repo,
+                            homepage=docs_site.published_url,
+                            logger=self._logger.bind(
+                                **docs_registrar.log_context,
+                                github_repo=f"{github_owner}/{github_name}",
+                            ),
+                        )
 
-            # The pushed tree must come from the same template values as the
-            # repository that was created. Nothing changes them yet, but if
-            # anything ever does, this renders the template again first.
-            rendered = self._rerender_if_stale(
-                rendered,
-                template=template,
-                template_values=template_values,
-                git_ref=git_ref,
-                work_dir=work_dir,
-            )
-            self._push_project(
-                rendered=rendered,
-                template=template,
-                github_client=github_client,
-                github_repo_url=github_repo_url,
-            )
+            with progress.step(CreationStep.push):
+                # The pushed tree must come from the same template values as
+                # the repository that was created. Nothing changes them yet,
+                # but if anything ever does, this renders the template again
+                # first.
+                rendered = self._rerender_if_stale(
+                    rendered,
+                    template=template,
+                    template_values=template_values,
+                    git_ref=git_ref,
+                    work_dir=work_dir,
+                )
+                self._push_project(
+                    rendered=rendered,
+                    template=template,
+                    github_client=github_client,
+                    github_repo_url=github_repo_url,
+                )
 
         # Update the Slack message with the rendered project details
         reply_blocks: list[SlackBlock] = []

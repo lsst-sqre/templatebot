@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 from docverse.models import (
     DefaultEditionConfig,
     OrgRole,
+    Project,
     ProjectCreate,
     ProjectGitHubBindingCreate,
 )
@@ -30,6 +31,8 @@ from templatebot.templateannotation import (
     DocverseDocsSettings,
     LtdDocsSettings,
 )
+
+from .creationprogress import CreationProgress, CreationStep
 
 __all__ = [
     "CreatedRepository",
@@ -310,6 +313,7 @@ class DocsRegistrar(ABC):
         *,
         repository: CreatedRepository,
         user_id: str,
+        progress: CreationProgress,
     ) -> DocsSite:
         """Register the project, once its GitHub repository exists.
 
@@ -321,11 +325,20 @@ class DocsRegistrar(ABC):
             The project's GitHub repository.
         user_id
             The Slack ID of the user who requested the project.
+        progress
+            The progress of the project's creation. Each registration step
+            runs as a step of it, and records what it creates in it.
 
         Returns
         -------
         DocsSite
             Where the project's documentation is published.
+
+        Raises
+        ------
+        ProjectCreationError
+            Raised if a registration step fails, naming the step and what
+            had been created before it.
         """
 
 
@@ -370,12 +383,17 @@ class LtdDocsRegistrar(DocsRegistrar):
         *,
         repository: CreatedRepository,
         user_id: str,
+        progress: CreationProgress,
     ) -> DocsSite:
-        ltd_info = await self._ltd_client.register_ltd_product(
-            slug=project.slug,
-            title=project.title,
-            github_repo=repository.html_url,
-            main_mode=self._settings.main_mode,
+        with progress.step(CreationStep.register_ltd_product):
+            ltd_info = await self._ltd_client.register_ltd_product(
+                slug=project.slug,
+                title=project.title,
+                github_repo=repository.html_url,
+                main_mode=self._settings.main_mode,
+            )
+        progress.created = replace(
+            progress.created, ltd_product_slug=project.slug
         )
         self._logger.info(
             "Registered project on LSST the Docs", ltd_info=ltd_info
@@ -553,25 +571,74 @@ class DocverseDocsRegistrar(DocsRegistrar):
         *,
         repository: CreatedRepository,
         user_id: str,
+        progress: CreationProgress,
     ) -> DocsSite:
         """Provision the repository's Gafaelfawr GitHub project, then create
         the Docverse project, bound to the repository.
 
         Raises
         ------
-        templatebot.storage.gafaelfawrclient.GafaelfawrApiError
-            Raised if Gafaelfawr rejects the GitHub project. Nothing has been
-            sent to Docverse.
-        GitHubProjectMismatchError
-            Raised if the Gafaelfawr GitHub project trusts a different
-            repository. Nothing has been sent to Docverse.
-        templatebot.storage.docverseclient.DocverseApiError
-            Raised if Docverse rejects the project, for example because its
-            slug already exists in the organization.
+        ProjectCreationError
+            Raised if a step fails, with the step's error as its cause:
+
+            - `~CreationStep.provision_gafaelfawr_project` if Gafaelfawr
+              rejects the GitHub project
+              (`~templatebot.storage.gafaelfawrclient.GafaelfawrApiError`).
+              Nothing has been sent to Docverse.
+            - `~CreationStep.check_github_project` if the Gafaelfawr GitHub
+              project trusts a different repository
+              (`GitHubProjectMismatchError`). Nothing has been sent to
+              Docverse.
+            - `~CreationStep.create_docverse_project` if Docverse rejects
+              the project, for example because its slug already exists in
+              the organization
+              (`~templatebot.storage.docverseclient.DocverseApiError`).
         """
-        await self._provision_github_project(
-            project, repository=repository, user_id=user_id
+        with progress.step(CreationStep.provision_gafaelfawr_project):
+            github_project = await self._provision_github_project(
+                project, repository=repository, user_id=user_id
+            )
+        progress.created = replace(
+            progress.created,
+            gafaelfawr_project_id=github_project.id,
+            gafaelfawr_username=github_project.username,
         )
+        with progress.step(CreationStep.check_github_project):
+            self._check_github_project(github_project, repository=repository)
+        with progress.step(CreationStep.create_docverse_project):
+            created = await self._create_docverse_project(
+                project, repository=repository
+            )
+        published_url = (
+            created.default_edition.published_url
+            if created.default_edition is not None
+            else None
+        )
+        progress.created = replace(
+            progress.created,
+            docverse_org=self._settings.org,
+            docverse_slug=created.slug,
+            docverse_published_url=published_url,
+        )
+        self._logger.info(
+            "docverse_project_created",
+            github_repo=f"{repository.owner}/{repository.name}",
+            docverse_slug=created.slug,
+            docverse_project_id=created.id,
+            published_url=published_url,
+        )
+        return DocsSite(published_url=published_url)
+
+    async def _create_docverse_project(
+        self, project: DocsProject, *, repository: CreatedRepository
+    ) -> Project:
+        """Create the Docverse project, bound to the repository.
+
+        Raises
+        ------
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse rejects the project.
+        """
         request = ProjectCreate(
             slug=project.slug,
             title=project.title,
@@ -586,22 +653,9 @@ class DocverseDocsRegistrar(DocsRegistrar):
             request.default_edition = DefaultEditionConfig(
                 tracking_mode=self._settings.tracking_mode
             )
-        created = await self._docverse_client.create_project(
+        return await self._docverse_client.create_project(
             org=self._settings.org, project=request
         )
-        published_url = (
-            created.default_edition.published_url
-            if created.default_edition is not None
-            else None
-        )
-        self._logger.info(
-            "docverse_project_created",
-            github_repo=f"{repository.owner}/{repository.name}",
-            docverse_slug=created.slug,
-            docverse_project_id=created.id,
-            published_url=published_url,
-        )
-        return DocsSite(published_url=published_url)
 
     async def _provision_github_project(
         self,
@@ -610,16 +664,12 @@ class DocverseDocsRegistrar(DocsRegistrar):
         repository: CreatedRepository,
         user_id: str,
     ) -> GitHubProject:
-        """Provision the repository's Gafaelfawr GitHub project and check
-        that it trusts the repository GitHub created.
+        """Provision the repository's Gafaelfawr GitHub project.
 
         Raises
         ------
         templatebot.storage.gafaelfawrclient.GafaelfawrApiError
             Raised if Gafaelfawr rejects the GitHub project.
-        GitHubProjectMismatchError
-            Raised if the GitHub project is bound to a different repository
-            or owner ID than the repository GitHub created.
         """
         github_repo = f"{repository.owner}/{repository.name}"
         requested_by = f"slack:{user_id}"
@@ -639,6 +689,20 @@ class DocverseDocsRegistrar(DocsRegistrar):
             gafaelfawr_project_created=provisioned.created,
             requested_by=requested_by,
         )
+        return github_project
+
+    def _check_github_project(
+        self, github_project: GitHubProject, *, repository: CreatedRepository
+    ) -> None:
+        """Check that the Gafaelfawr GitHub project trusts the repository
+        GitHub created.
+
+        Raises
+        ------
+        GitHubProjectMismatchError
+            Raised if the GitHub project is bound to a different repository
+            or owner ID than the repository GitHub created.
+        """
         if (
             github_project.repository_id != repository.id
             or github_project.repository_owner_id != repository.owner_id
@@ -646,4 +710,3 @@ class DocverseDocsRegistrar(DocsRegistrar):
             raise GitHubProjectMismatchError(
                 repository=repository, project=github_project
             )
-        return github_project

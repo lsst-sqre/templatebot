@@ -20,6 +20,8 @@ from templatebot.storage.authordb import (
     AuthorNotFoundError,
     AuthorServiceError,
 )
+from templatebot.storage.docverseclient import DocverseApiError
+from templatebot.storage.gafaelfawrclient import GafaelfawrApiError
 from templatebot.storage.repo import RepoManager
 from templatebot.storage.slack import (
     SlackApiError,
@@ -37,6 +39,7 @@ from templatebot.storage.slack.variablesmodal import (
 )
 from templatebot.templateannotation import TemplateAnnotationError
 
+from .creationprogress import CreatedResources, ProjectCreationError
 from .docsregistration import (
     DocverseNotConfiguredError,
     DocverseOrganizationError,
@@ -58,6 +61,31 @@ AUTHORDB_EDIT_URL = (
 Opening this URL starts a pull request adding an author, which is the only
 way a missing author ID gets fixed.
 """
+
+
+def _service_error_type(error: Exception) -> tuple[str, str] | None:
+    """Find the error type a Gafaelfawr or Docverse error response carried.
+
+    Parameters
+    ----------
+    error
+        The error that ended a creation attempt.
+
+    Returns
+    -------
+    tuple of str, or None
+        The name of the service and its error type, such as
+        ``("Gafaelfawr", "github_project_overlap")``, or `None` if the error
+        is not a Gafaelfawr or Docverse error, or its response carried no
+        error type.
+    """
+    match error:
+        case GafaelfawrApiError(error_type=str() as error_type):
+            return "Gafaelfawr", error_type
+        case DocverseApiError(error_type=str() as error_type):
+            return "Docverse", error_type
+        case _:
+            return None
 
 
 class SlackViewService:
@@ -235,6 +263,23 @@ class SlackViewService:
                 modal_values=modal_values,
                 user_id=payload.user.id,
             )
+        except ProjectCreationError as e:
+            # A step failed after the GitHub repository was created, and
+            # nothing is rolled back. The user must not hear that nothing
+            # was created: both they and the operators hear which step
+            # failed and what already exists, so an operator can finish or
+            # clean up the project by hand.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_partial_creation_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
+                ),
+            )
+            raise
         except Exception as e:
             await self._report_abandoned_creation(
                 error=e,
@@ -419,7 +464,9 @@ class SlackViewService:
         error
             The exception that ended the creation attempt. It is reported by
             type rather than by message, since its text is not written for
-            the user.
+            the user. For a `ProjectCreationError` the marker log and the
+            operator alert report the failed step's own error, along with
+            the step and what had been created.
         metadata
             The modal's private metadata, carrying the template name and the
             Slack message that triggered it.
@@ -441,8 +488,7 @@ class SlackViewService:
             channel=metadata.trigger_channel_id,
             message_ts=metadata.trigger_message_ts,
             user=user_id,
-            error=str(error),
-            error_type=type(error).__name__,
+            **self._error_log_context(error),
         )
         if self._slack_alert_client is not None:
             # Safir's webhook client logs and swallows its own failures, so
@@ -457,6 +503,36 @@ class SlackViewService:
             error=error, metadata=metadata
         )
         await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _error_log_context(self, error: Exception) -> dict[str, str | int]:
+        """Describe the error that abandoned a creation for its marker log.
+
+        Parameters
+        ----------
+        error
+            The exception that ended the creation attempt.
+
+        Returns
+        -------
+        dict
+            The error's message and type. For a `ProjectCreationError`
+            these are of the failed step's own error, joined by the failed
+            step and every created resource. A Gafaelfawr or Docverse error
+            adds the service's error type.
+        """
+        context: dict[str, str | int] = {}
+        cause = error
+        if isinstance(error, ProjectCreationError):
+            cause = error.cause
+            context["failed_step"] = error.step.value
+            context.update(error.created.log_context)
+        context["error"] = str(cause)
+        context["error_type"] = type(cause).__name__
+        service_error = _service_error_type(cause)
+        if service_error is not None:
+            service, error_type = service_error
+            context[f"{service.lower()}_error_type"] = error_type
+        return context
 
     def _format_author_service_error_message(
         self,
@@ -626,6 +702,89 @@ class SlackViewService:
             self._submitted_values_block(modal_values),
         ]
 
+    def _format_partial_creation_message(
+        self,
+        *,
+        error: ProjectCreationError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a creation that failed after its
+        GitHub repository was created.
+
+        Unlike every other failure message, this one cannot say that nothing
+        was created. It names the failed step in plain terms and lists what
+        already exists, which is not removed. Since a new attempt would
+        start a second project alongside the first, the user is asked to
+        wait for the operators rather than try again, and the submitted
+        values are handed back in case they are asked to.
+        """
+        text = (
+            "I couldn't finish creating your project from the "
+            f"`{metadata.template_name}` template."
+        )
+        resources = "\n".join(
+            f"• *{heading}:* {description}"
+            for heading, description in self._describe_created_resources(
+                error.created
+            )
+        )
+        detail = (
+            f"{text}\n\nSomething went wrong while {error.step.description}. "
+            "By then, part of your project had already been created, and it "
+            f"hasn't been removed:\n\n{resources}\n\n"
+            f"{self._operator_follow_up()} It's best not to try again until "
+            "it's been sorted out."
+            "\n\nHere are the values you submitted, in case you're asked to "
+            "try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _describe_created_resources(
+        self, created: CreatedResources
+    ) -> list[tuple[str, str]]:
+        """Describe each resource a failed creation left behind.
+
+        Both the user's message and the operator alert list the resources
+        this way, so the two always agree on what exists.
+
+        Parameters
+        ----------
+        created
+            What the creation had created when it failed.
+
+        Returns
+        -------
+        list of tuple of str
+            A heading and a description for each resource, starting with the
+            GitHub repository.
+        """
+        resources = [("Repository", created.github_repo_url)]
+        if created.gafaelfawr_project_id is not None:
+            gafaelfawr_project = (
+                f"ID `{created.gafaelfawr_project_id}`, bot user "
+                f"`{created.gafaelfawr_username}`"
+            )
+            resources.append(("Gafaelfawr GitHub project", gafaelfawr_project))
+        if created.docverse_slug is not None:
+            docverse_project = (
+                f"`{created.docverse_slug}` in the `{created.docverse_org}` "
+                "organization"
+            )
+            if created.docverse_published_url is not None:
+                docverse_project += (
+                    f", published at {created.docverse_published_url}"
+                )
+            resources.append(("Docverse project", docverse_project))
+        if created.ltd_product_slug is not None:
+            resources.append(
+                ("LSST the Docs product", f"`{created.ltd_product_slug}`")
+            )
+        return resources
+
     async def _report_docverse_slug_taken(
         self,
         *,
@@ -731,19 +890,53 @@ class SlackViewService:
         which template, in which channel, for which user. The exception is
         reported by type and message, matching the marker log; the traceback
         stays in the application logs, where it cannot leak into a Slack
-        channel.
+        channel. A Gafaelfawr or Docverse error also gets the service's
+        error type as a field of its own.
+
+        For a `ProjectCreationError` the alert also names the failed step
+        and gives a field to each resource that already exists, so an
+        operator can finish or clean up the project by hand; the exception
+        is the failed step's own error.
         """
         noun = "file" if metadata.type == "file" else "project"
+        message = (
+            f"Abandoned {noun} creation from the "
+            f"`{metadata.template_name}` template."
+        )
+        fields = self._alert_fields(metadata=metadata, user_id=user_id)
+        cause = error
+        if isinstance(error, ProjectCreationError):
+            cause = error.cause
+            message += (
+                f" It failed while {error.step.description}, after the "
+                "resources below were created. They were not removed."
+            )
+            fields.append(
+                SlackTextField(
+                    heading="Failed step", text=error.step.description
+                )
+            )
+            fields.extend(
+                SlackTextField(heading=heading, text=text)
+                for heading, text in self._describe_created_resources(
+                    error.created
+                )
+            )
+        service_error = _service_error_type(cause)
+        if service_error is not None:
+            service, error_type = service_error
+            fields.append(
+                SlackTextField(
+                    heading=f"{service} error type", text=error_type
+                )
+            )
         return SlackMessage(
-            message=(
-                f"Abandoned {noun} creation from the "
-                f"`{metadata.template_name}` template."
-            ),
-            fields=self._alert_fields(metadata=metadata, user_id=user_id),
+            message=message,
+            fields=fields,
             blocks=[
                 SlackCodeBlock(
                     heading="Exception",
-                    code=f"{type(error).__name__}: {error!s}",
+                    code=f"{type(cause).__name__}: {cause!s}",
                 )
             ],
         )
