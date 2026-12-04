@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 import respx
 import structlog
-from docverse.models import ProjectCreate, ProjectGitHubBindingCreate
+from docverse.models import OrgRole, ProjectCreate, ProjectGitHubBindingCreate
 from pydantic import SecretStr
 from rubin.repertoire import DiscoveryClient
 
@@ -21,14 +21,20 @@ from templatebot.storage.docverseclient import (
     DocverseClient,
     DocverseNotDiscoveredError,
 )
+from templatebot.storage.retry import MAX_ATTEMPTS
 from tests.support.docverse import (
     DOCVERSE_API_URL,
     REPERTOIRE_URL,
     mock_discovery,
+    organization_json,
+    organization_summary_json,
     project_json,
 )
 
-PROJECTS_URL = f"{DOCVERSE_API_URL}/orgs/rubin/projects"
+ORGS_URL = f"{DOCVERSE_API_URL}/orgs"
+ORG_URL = f"{ORGS_URL}/rubin"
+PROJECTS_URL = f"{ORG_URL}/projects"
+PROJECT_URL = f"{PROJECTS_URL}/testn-001"
 PUBLISHED_URL = "https://testn-001.lsst.io/"
 
 
@@ -244,6 +250,291 @@ async def test_create_project_is_never_retried(
 
     assert exc_info.value.status_code == 503
     assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_organization_reads_the_discovered_url(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """The organization is read from the Docverse API that service
+    discovery names, authenticated with templatebot's token.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(ORG_URL).mock(
+        return_value=httpx.Response(200, json=organization_json(org="rubin"))
+    )
+
+    organization = await client.get_organization("rubin")
+
+    assert route.call_count == 1
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == "Bearer gt-token"
+    assert organization.slug == "rubin"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize(
+    ("status_code", "error_type", "message"),
+    [
+        pytest.param(
+            404, "not_found", "Organization rubin not found", id="404-missing"
+        ),
+        pytest.param(
+            403, "permission_denied", "No role in rubin", id="403-no-role"
+        ),
+    ],
+)
+async def test_get_organization_raises_a_typed_error(
+    status_code: int,
+    error_type: str,
+    message: str,
+    respx_mock: respx.MockRouter,
+    client: DocverseClient,
+) -> None:
+    """A missing organization (404) or one templatebot has no role in (403)
+    is a typed error carrying Docverse's status and error type, raised after
+    a single request: a client error is never retried.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(ORG_URL).mock(
+        return_value=httpx.Response(
+            status_code,
+            json={"detail": [{"msg": message, "type": error_type}]},
+        )
+    )
+
+    with pytest.raises(DocverseApiError) as exc_info:
+        await client.get_organization("rubin")
+
+    assert exc_info.value.status_code == status_code
+    assert exc_info.value.error_type == error_type
+    assert exc_info.value.method == "GET"
+    assert exc_info.value.url == ORG_URL
+    assert message in str(exc_info.value)
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["reader", "uploader", "admin"])
+async def test_get_org_role_reads_the_callers_role(
+    role: str, respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """The caller's role in an organization is its entry in the listing of
+    organizations the caller has a role in.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(ORGS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                organization_summary_json(org="other", role="admin"),
+                organization_summary_json(org="rubin", role=role),
+            ],
+        )
+    )
+
+    org_role = await client.get_org_role("rubin")
+
+    assert route.call_count == 1
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == "Bearer gt-token"
+    assert org_role == OrgRole(role)
+
+
+@pytest.mark.asyncio
+async def test_get_org_role_is_none_without_a_role(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """An organization missing from the listing is one templatebot has no
+    role in.
+    """
+    mock_discovery(respx_mock)
+    respx_mock.get(ORGS_URL).mock(
+        return_value=httpx.Response(
+            200, json=[organization_summary_json(org="other", role="admin")]
+        )
+    )
+
+    assert await client.get_org_role("rubin") is None
+
+
+@pytest.mark.asyncio
+async def test_get_project_is_none_for_a_free_slug(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """A 404 for the project means its slug is free. Soft-deleted projects
+    are asked for too, since Docverse never reuses their slugs.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(PROJECT_URL).mock(
+        return_value=httpx.Response(
+            404,
+            json={
+                "detail": [
+                    {"msg": "Project testn-001 not found", "type": "not_found"}
+                ]
+            },
+        )
+    )
+
+    project = await client.get_project(org="rubin", slug="testn-001")
+
+    assert project is None
+    assert route.call_count == 1
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == "Bearer gt-token"
+    assert request.url.params["include_deleted"] == "true"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["live", "soft-deleted"]
+)
+async def test_get_project_returns_a_taken_slug(
+    deleted: bool,  # noqa: FBT001
+    respx_mock: respx.MockRouter,
+    client: DocverseClient,
+) -> None:
+    """A project with the slug, live or soft-deleted, is returned, and a
+    soft-deleted one carries its deletion date.
+    """
+    mock_discovery(respx_mock)
+    respx_mock.get(PROJECT_URL, params={"include_deleted": "true"}).mock(
+        return_value=httpx.Response(
+            200,
+            json=project_json(
+                org="rubin",
+                slug="testn-001",
+                title="A technote",
+                owner="lsst-sqre-testing",
+                published_url=PUBLISHED_URL,
+                deleted=deleted,
+            ),
+        )
+    )
+
+    project = await client.get_project(org="rubin", slug="testn-001")
+
+    assert project is not None
+    assert project.slug == "testn-001"
+    assert (project.date_deleted is not None) is deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_get_project_raises_other_errors(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """Only a 404 means the slug is free: any other rejection is a typed
+    error, so a project templatebot cannot see is never taken for a free
+    slug.
+    """
+    mock_discovery(respx_mock)
+    respx_mock.get(PROJECT_URL).mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "detail": [
+                    {"msg": "Permission denied", "type": "permission_denied"}
+                ]
+            },
+        )
+    )
+
+    with pytest.raises(DocverseApiError) as exc_info:
+        await client.get_project(org="rubin", slug="testn-001")
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.error_type == "permission_denied"
+
+
+@dataclass(frozen=True)
+class GetCase:
+    """A Docverse GET request and the response that answers it."""
+
+    url: str
+    """The URL of the request."""
+
+    response: httpx.Response
+    """A successful response to the request."""
+
+    call: Callable[[DocverseClient], Awaitable[object]]
+    """Send the request with the client."""
+
+
+GET_CASES = [
+    pytest.param(
+        GetCase(
+            url=ORG_URL,
+            response=httpx.Response(200, json=organization_json(org="rubin")),
+            call=lambda client: client.get_organization("rubin"),
+        ),
+        id="organization",
+    ),
+    pytest.param(
+        GetCase(
+            url=ORGS_URL,
+            response=httpx.Response(
+                200,
+                json=[organization_summary_json(org="rubin", role="admin")],
+            ),
+            call=lambda client: client.get_org_role("rubin"),
+        ),
+        id="role",
+    ),
+    pytest.param(
+        GetCase(
+            url=PROJECT_URL,
+            response=httpx.Response(404),
+            call=lambda client: client.get_project(
+                org="rubin", slug="testn-001"
+            ),
+        ),
+        id="project",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize("case", GET_CASES)
+async def test_get_retries_a_server_error(
+    case: GetCase, respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """Reading from Docverse is safe to repeat, so a server error is retried
+    and the answer from the retry is used.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(case.url).mock(
+        side_effect=[httpx.Response(503), case.response]
+    )
+
+    await case.call(client)
+
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize("case", GET_CASES)
+async def test_get_raises_once_retries_are_exhausted(
+    case: GetCase, respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """If Docverse keeps failing, the typed error carries the last server
+    error once every attempt has failed.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(case.url).mock(
+        side_effect=[httpx.Response(503) for _ in range(MAX_ATTEMPTS)]
+    )
+
+    with pytest.raises(DocverseApiError) as exc_info:
+        await case.call(client)
+
+    assert route.call_count == MAX_ATTEMPTS
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.method == "GET"
 
 
 @pytest.mark.asyncio

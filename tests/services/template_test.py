@@ -15,6 +15,7 @@ import pytest
 import respx
 import structlog
 from cookiecutter.exceptions import FailedHookException
+from docverse.models import OrgRole
 from gidgethub import BadRequest
 from jinja2 import TemplateSyntaxError
 from pydantic import SecretStr, ValidationError
@@ -23,7 +24,10 @@ from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
 from templatebot.services.docsregistration import (
+    DocverseAdminRoleMissingError,
     DocverseNotConfiguredError,
+    DocverseOrganizationUnavailableError,
+    DocverseSlugTakenError,
     GitHubProjectMismatchError,
 )
 from templatebot.services.template import TemplateRenderError, TemplateService
@@ -35,12 +39,15 @@ from templatebot.storage.gafaelfawrclient import (
 )
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
+from templatebot.storage.retry import MAX_ATTEMPTS
 from templatebot.storage.slack import SlackWebApiClient
 from templatebot.templateannotation import TemplateAnnotationError
 from tests.support.docverse import (
     DOCVERSE_API_URL,
     REPERTOIRE_URL,
     mock_discovery,
+    organization_json,
+    organization_summary_json,
     project_json,
 )
 from tests.support.gafaelfawr import GAFAELFAWR_API_URL, github_project_json
@@ -74,8 +81,17 @@ DOCVERSE_SLUG = "testn-001"
 
 DOCVERSE_REPO_URL = f"https://github.com/lsst-sqre-testing/{DOCVERSE_SLUG}"
 
-DOCVERSE_PROJECTS_URL = f"{DOCVERSE_API_URL}/orgs/rubin/projects"
+DOCVERSE_ORGS_URL = f"{DOCVERSE_API_URL}/orgs"
+"""Docverse's listing of the organizations templatebot has a role in."""
+
+DOCVERSE_ORG_URL = f"{DOCVERSE_ORGS_URL}/rubin"
+"""The ``technote_docverse`` annotation's Docverse organization."""
+
+DOCVERSE_PROJECTS_URL = f"{DOCVERSE_ORG_URL}/projects"
 """Where projects of the ``technote_docverse`` annotation's org are made."""
+
+DOCVERSE_PROJECT_URL = f"{DOCVERSE_PROJECTS_URL}/{DOCVERSE_SLUG}"
+"""The Docverse project the ``technote_docverse`` template would create."""
 
 DOCVERSE_PUBLISHED_URL = "https://testn-001.docs.example.org/"
 """The published URL Docverse reports for the new project."""
@@ -441,6 +457,101 @@ def mock_gafaelfawr(
     )
 
 
+@dataclass(frozen=True)
+class DocversePreflightRoutes:
+    """The Docverse requests of a Docverse-annotated template's preflight."""
+
+    organization: respx.Route
+    """``GET /orgs/{org}``: the annotation's organization."""
+
+    role: respx.Route
+    """``GET /orgs``: the organizations templatebot has a role in."""
+
+    project: respx.Route
+    """``GET /orgs/{org}/projects/{slug}?include_deleted=true``: whether
+    the new project's slug is taken.
+    """
+
+
+def docverse_error(status_code: int, error_type: str) -> httpx.Response:
+    """Build a Docverse error response in the Safir format."""
+    return httpx.Response(
+        status_code,
+        json={"detail": [{"msg": f"Error {error_type}", "type": error_type}]},
+    )
+
+
+def mock_docverse_preflight(
+    respx_mock: respx.MockRouter,
+    *,
+    organization: httpx.Response | None = None,
+    role: str | None = "admin",
+    project: httpx.Response | None = None,
+    steps: list[str] | None = None,
+) -> DocversePreflightRoutes:
+    """Mock the Docverse checks in the preflight of the
+    ``technote_docverse`` annotation.
+
+    By default every check passes: the organization exists, templatebot is
+    an admin of it, and the new project's slug is free. Calling this again
+    replaces the behaviour of the routes, since respx reuses a route with
+    the same pattern.
+
+    Parameters
+    ----------
+    respx_mock
+        The respx router.
+    organization
+        A response to return instead of the organization.
+    role
+        Templatebot's role in the organization, or `None` for no role.
+    project
+        A response to return for the new project's slug instead of a 404.
+        The route only matches a request that asks for soft-deleted
+        projects too.
+    steps
+        A step log to record the checks in.
+
+    Returns
+    -------
+    DocversePreflightRoutes
+        The routes of the checks.
+    """
+
+    def record(step: str) -> None:
+        if steps is not None:
+            steps.append(step)
+
+    def get_organization(request: httpx.Request) -> httpx.Response:
+        record("get_docverse_org")
+        if organization is not None:
+            return organization
+        return httpx.Response(200, json=organization_json(org="rubin"))
+
+    def get_role(request: httpx.Request) -> httpx.Response:
+        record("get_docverse_role")
+        orgs = [organization_summary_json(org="other", role="admin")]
+        if role is not None:
+            orgs.append(organization_summary_json(org="rubin", role=role))
+        return httpx.Response(200, json=orgs)
+
+    def get_project(request: httpx.Request) -> httpx.Response:
+        record("get_docverse_project")
+        if project is not None:
+            return project
+        return docverse_error(404, "not_found")
+
+    return DocversePreflightRoutes(
+        organization=respx_mock.get(DOCVERSE_ORG_URL).mock(
+            side_effect=get_organization
+        ),
+        role=respx_mock.get(DOCVERSE_ORGS_URL).mock(side_effect=get_role),
+        project=respx_mock.get(
+            DOCVERSE_PROJECT_URL, params={"include_deleted": "true"}
+        ).mock(side_effect=get_project),
+    )
+
+
 def mock_docverse(
     respx_mock: respx.MockRouter,
     *,
@@ -448,11 +559,13 @@ def mock_docverse(
     response: httpx.Response | None = None,
     steps: list[str] | None = None,
 ) -> respx.Route:
-    """Mock service discovery, Gafaelfawr's provisioning and Docverse's
-    project creation for the ``technote_docverse`` annotation.
+    """Mock service discovery, Docverse's preflight checks, Gafaelfawr's
+    provisioning and Docverse's project creation for the
+    ``technote_docverse`` annotation.
 
-    Gafaelfawr provisions the project as `mock_gafaelfawr` does by default;
-    call `mock_gafaelfawr` afterwards for anything else.
+    The preflight checks pass as `mock_docverse_preflight` makes them by
+    default, and Gafaelfawr provisions the project as `mock_gafaelfawr`
+    does by default; call either afterwards for anything else.
 
     Parameters
     ----------
@@ -463,7 +576,8 @@ def mock_docverse(
     response
         A response to return instead of the created project.
     steps
-        A step log to record the provisioning and project creation in.
+        A step log to record the preflight checks, the provisioning and the
+        project creation in.
 
     Returns
     -------
@@ -471,6 +585,7 @@ def mock_docverse(
         The project creation route.
     """
     mock_discovery(respx_mock)
+    mock_docverse_preflight(respx_mock, steps=steps)
     mock_gafaelfawr(respx_mock, steps=steps)
 
     def create(request: httpx.Request) -> httpx.Response:
@@ -1332,10 +1447,13 @@ async def test_docverse_registration_steps_run_in_order(
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
-    """The repository is created first, then its Gafaelfawr GitHub project
-    is provisioned, then the Docverse project bound to it is created, then
-    the repository gets Docverse's published URL as its homepage, and only
-    then is the rendered tree pushed.
+    """Preflight checks the Docverse organization, templatebot's role in it
+    and the new project's slug, in that order, before anything is created.
+    A passing preflight is followed by the creation sequence: the
+    repository is created, then its Gafaelfawr GitHub project is
+    provisioned, then the Docverse project bound to it is created, then the
+    repository gets Docverse's published URL as its homepage, and only then
+    is the rendered tree pushed.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
@@ -1352,12 +1470,48 @@ async def test_docverse_registration_steps_run_in_order(
     )
 
     assert steps == [
+        "get_docverse_org",
+        "get_docverse_role",
+        "get_docverse_project",
         "create_repo",
         "provision_gafaelfawr_project",
         "create_docverse_project",
         "update_homepage",
         "push",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_docverse_preflight_passed_is_logged(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A passing Docverse preflight is a structured event naming the docs
+    platform, the Docverse organization and the new project's slug, logged
+    before the repository is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+
+    with capture_logs() as logs:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    events = [
+        entry for entry in logs if entry["event"] == "docs_preflight_passed"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "info"
+    assert events[0]["docs_platform"] == "docverse"
+    assert events[0]["docverse_org"] == "rubin"
+    assert events[0]["docverse_slug"] == DOCVERSE_SLUG
 
 
 @pytest.mark.asyncio
@@ -1582,6 +1736,195 @@ async def test_docverse_missing_from_discovery_fails_preflight(
     assert github_client.created == []
     assert git_clone.pushes == []
     assert docverse_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(docverse_error(404, "not_found"), id="404-missing"),
+        pytest.param(
+            docverse_error(403, "permission_denied"), id="403-no-role"
+        ),
+        pytest.param(docverse_error(401, "invalid_token"), id="401-bad-token"),
+    ],
+)
+async def test_unavailable_docverse_org_fails_preflight(
+    response: httpx.Response,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """An annotated organization that doesn't exist, or that templatebot's
+    token can't reach, stops the creation in preflight: nothing is created,
+    and the role and slug are never checked.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    preflight = mock_docverse_preflight(respx_mock, organization=response)
+    status_code = response.status_code
+
+    with pytest.raises(DocverseOrganizationUnavailableError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.org == "rubin"
+    assert "rubin" in str(exc_info.value)
+    assert str(status_code) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, DocverseApiError)
+    assert preflight.organization.call_count == 1
+    assert preflight.role.call_count == 0
+    assert preflight.project.call_count == 0
+    assert len(renderer.calls) == 1
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize("role", ["reader", "uploader", None])
+async def test_docverse_role_without_admin_fails_preflight(
+    role: str | None,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """Docverse requires the admin role to create a project, so templatebot
+    with any lesser role, or none, stops in preflight with an error naming
+    the organization and the missing admin role. Nothing is created and the
+    slug is never checked.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    preflight = mock_docverse_preflight(respx_mock, role=role)
+
+    with pytest.raises(DocverseAdminRoleMissingError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.org == "rubin"
+    assert exc_info.value.role == (OrgRole(role) if role else None)
+    message = str(exc_info.value)
+    assert "rubin" in message
+    assert "admin role" in message
+    assert (role or "no role") in message
+    assert preflight.role.call_count == 1
+    assert preflight.project.call_count == 0
+    assert len(renderer.calls) == 1
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["live", "soft-deleted"]
+)
+async def test_taken_docverse_slug_fails_preflight(
+    deleted: bool,  # noqa: FBT001
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A slug that already names a Docverse project stops the creation in
+    preflight, even if that project is soft-deleted, since Docverse never
+    reuses a slug. Nothing is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    preflight = mock_docverse_preflight(
+        respx_mock,
+        project=httpx.Response(
+            200,
+            json=project_json(
+                org="rubin",
+                slug=DOCVERSE_SLUG,
+                title="An earlier technote",
+                owner="lsst-sqre-testing",
+                published_url=DOCVERSE_PUBLISHED_URL,
+                deleted=deleted,
+            ),
+        ),
+    )
+
+    with pytest.raises(DocverseSlugTakenError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.org == "rubin"
+    assert exc_info.value.slug == DOCVERSE_SLUG
+    assert exc_info.value.deleted is deleted
+    assert DOCVERSE_SLUG in str(exc_info.value)
+    assert ("soft-deleted" in str(exc_info.value)) is deleted
+    assert preflight.project.call_count == 1
+    assert len(renderer.calls) == 1
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_docverse_outage_in_preflight_creates_nothing(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A Docverse server error that outlasts the retries is not a setup
+    problem: it propagates as Docverse's own error, still before anything is
+    created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    preflight = mock_docverse_preflight(
+        respx_mock, organization=httpx.Response(503)
+    )
+
+    with pytest.raises(DocverseApiError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert preflight.organization.call_count == MAX_ATTEMPTS
+    assert github_client.created == []
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
 
 
 @pytest.mark.asyncio

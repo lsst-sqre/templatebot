@@ -17,7 +17,11 @@ from structlog.testing import capture_logs
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.constants import TEMPLATE_VARIABLES_MODAL_CALLBACK_ID
-from templatebot.services.docsregistration import DocverseNotConfiguredError
+from templatebot.services.docsregistration import (
+    DocverseAdminRoleMissingError,
+    DocverseNotConfiguredError,
+    DocverseOrganizationUnavailableError,
+)
 from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorServiceError
@@ -31,16 +35,20 @@ from tests.services.template_test import (
     CHANNEL_ID,
     CHAT_UPDATE_URL,
     DOCVERSE_MODAL_VALUES,
+    DOCVERSE_SLUG,
     MESSAGE_TS,
     OK,
     TEMPLATES_DIR,
     FakeGitClone,
     FakeGitHubClient,
     FakeRenderer,
+    docverse_error,
     make_service,
     mock_docverse,
+    mock_docverse_preflight,
     mock_gafaelfawr,
 )
+from tests.support.docverse import project_json
 
 CHAT_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
 ALERT_WEBHOOK_URL = "https://hooks.slack.com/services/T000/B000/testing"
@@ -1009,6 +1017,256 @@ async def test_docverse_not_configured_tells_the_user_nothing_was_created(
     alert = alert_route.calls[-1].request.content.decode()
     assert "DocverseNotConfiguredError" in alert
     assert "technote_docverse" in alert
+
+
+@pytest.fixture
+def _stub_render_and_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace cookiecutter and git with the template service tests' fakes,
+    so a project template from the test data can be created end to end.
+    """
+    monkeypatch.setattr(TemplateService, "_render_template", FakeRenderer())
+    monkeypatch.setattr(
+        "templatebot.services.template.GitClone", FakeGitClone()
+    )
+
+
+async def submit_docverse_technote(
+    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a technote modal for the Docverse-annotated template, with
+    Docverse registration configured.
+    """
+    await submit_view(
+        template=ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / "technote_docverse")
+        ),
+        github_client=github_client,
+        metadata=make_metadata(
+            template_name="technote_docverse", template_type="project"
+        ),
+        modal_values=DOCVERSE_MODAL_VALUES,
+        alert_webhook=alert_webhook,
+        docverse=True,
+    )
+
+
+SETUP_PROBLEM_CASES = [
+    pytest.param(
+        {"organization": docverse_error(404, "not_found")},
+        DocverseOrganizationUnavailableError,
+        id="org-missing",
+    ),
+    pytest.param(
+        {"role": "uploader"}, DocverseAdminRoleMissingError, id="not-admin"
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.parametrize(("preflight", "error"), SETUP_PROBLEM_CASES)
+async def test_docverse_org_setup_problem_is_not_the_users_to_fix(
+    preflight: dict[str, Any],
+    error: type[Exception],
+    respx_mock: respx.MockRouter,
+) -> None:
+    """An organization templatebot can't create projects in fails preflight
+    with a setup problem: the user hears that nothing was created, that it
+    isn't theirs to fix, and that operators know, and the error propagates.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, **preflight)
+
+    with pytest.raises(error):
+        await submit_docverse_technote(
+            github_client, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "technote_docverse" in report
+    assert "`rubin` organization on Docverse" in report
+    assert "No project was created" in report
+    assert "not something you can fix" in report
+    assert "operators have been notified" in report
+    # The submitted modal values, dumped for the user to paste back later.
+    assert "A Docverse technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+async def test_unavailable_docverse_org_alerts_the_operator(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator gets the abandoned-creation alert naming the Docverse
+    organization and Docverse's answer, and the marker log records it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, organization=docverse_error(404, "not_found")
+    )
+
+    with (
+        capture_logs() as logs,
+        pytest.raises(DocverseOrganizationUnavailableError),
+    ):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "Abandoned" in alert
+    assert "DocverseOrganizationUnavailableError" in alert
+    assert "organization rubin" in alert
+    assert "404" in alert
+    assert "technote_docverse" in alert
+    assert USER_ID in alert
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "DocverseOrganizationUnavailableError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+async def test_docverse_role_without_admin_alert_names_the_missing_role(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator alert for a missing admin role names the organization,
+    the admin role templatebot needs and the role it has.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, role="uploader")
+
+    with pytest.raises(DocverseAdminRoleMissingError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "Abandoned" in alert
+    assert "DocverseAdminRoleMissingError" in alert
+    assert "admin role" in alert
+    assert "organization rubin" in alert
+    assert "uploader" in alert
+
+
+def taken_project(*, deleted: bool) -> httpx.Response:
+    """Build Docverse's answer for a slug an earlier project has taken."""
+    return httpx.Response(
+        200,
+        json=project_json(
+            org="rubin",
+            slug=DOCVERSE_SLUG,
+            title="An earlier technote",
+            owner="lsst-sqre-testing",
+            published_url=None,
+            deleted=deleted,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["live", "soft-deleted"]
+)
+async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
+    deleted: bool,  # noqa: FBT001
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A slug already taken in Docverse, even by a soft-deleted project,
+    stops the creation in preflight: the user hears that the document name
+    is in use in Docverse and that nothing was created, and the submission
+    ends without an error.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, project=taken_project(deleted=deleted))
+
+    await submit_docverse_technote(github_client)
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert f"`{DOCVERSE_SLUG}` is already in use in Docverse" in report
+    assert "`rubin` organization" in report
+    assert ("deleted" in report) is deleted
+    assert "No project was created" in report
+    assert "A Docverse technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "_stub_render_and_push")
+async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A taken slug is logged as a warning naming the organization, the slug
+    and whether its project is soft-deleted. It is no incident, so there is
+    no operator alert and no abandoned-creation marker.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(respx_mock, project=taken_project(deleted=True))
+
+    with capture_logs() as logs:
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 0
+    events = [
+        entry for entry in logs if entry["event"] == "docverse_slug_taken"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["template"] == "technote_docverse"
+    assert events[0]["user"] == USER_ID
+    assert events[0]["docverse_org"] == "rubin"
+    assert events[0]["docverse_slug"] == DOCVERSE_SLUG
+    assert events[0]["docverse_project_deleted"] is True
+    assert not [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
 
 
 @pytest.mark.asyncio

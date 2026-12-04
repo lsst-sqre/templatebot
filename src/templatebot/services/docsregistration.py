@@ -8,12 +8,15 @@ from typing import ClassVar
 
 from docverse.models import (
     DefaultEditionConfig,
+    OrgRole,
     ProjectCreate,
     ProjectGitHubBindingCreate,
 )
+from httpx import codes
 from structlog.stdlib import BoundLogger
 
 from templatebot.storage.docverseclient import (
+    DocverseApiError,
     DocverseClient,
     DocverseNotDiscoveredError,
 )
@@ -33,11 +36,25 @@ __all__ = [
     "DocsProject",
     "DocsRegistrar",
     "DocsSite",
+    "DocverseAdminRoleMissingError",
     "DocverseDocsRegistrar",
     "DocverseNotConfiguredError",
+    "DocverseOrganizationError",
+    "DocverseOrganizationUnavailableError",
+    "DocverseSlugTakenError",
     "GitHubProjectMismatchError",
     "LtdDocsRegistrar",
 ]
+
+_ORGANIZATION_UNAVAILABLE_STATUSES = frozenset(
+    {codes.UNAUTHORIZED, codes.FORBIDDEN, codes.NOT_FOUND}
+)
+"""Docverse statuses for an organization templatebot cannot use.
+
+Each is a setup problem: a missing organization, a token Docverse does not
+accept, or no role in the organization. Any other failure, such as a server
+error, is not.
+"""
 
 
 class DocverseNotConfiguredError(Exception):
@@ -63,6 +80,107 @@ class DocverseNotConfiguredError(Exception):
             f"The {template_name} template registers its documentation with "
             "Docverse, but Docverse registration is not configured in this "
             f"templatebot environment: {reason}"
+        )
+
+
+class DocverseOrganizationError(Exception):
+    """Raised in preflight when templatebot cannot create projects in the
+    Docverse organization a template's annotation names.
+
+    This is a setup problem for templatebot's operators rather than for the
+    user or the template. It is found in preflight, so nothing has been
+    created when it is raised.
+
+    Parameters
+    ----------
+    org
+        The slug of the Docverse organization.
+    message
+        The error's message, which an operator alert shows.
+    """
+
+    def __init__(self, *, org: str, message: str) -> None:
+        self.org = org
+        super().__init__(message)
+
+
+class DocverseOrganizationUnavailableError(DocverseOrganizationError):
+    """Raised in preflight when the Docverse organization a template's
+    annotation names does not exist, or templatebot's token cannot reach it.
+
+    Parameters
+    ----------
+    org
+        The slug of the Docverse organization.
+    error
+        Docverse's response to the request for the organization. Its status
+        and error type are part of this error's message.
+    """
+
+    def __init__(self, *, org: str, error: DocverseApiError) -> None:
+        self.status_code = error.status_code
+        super().__init__(
+            org=org,
+            message=(
+                f"The Docverse organization {org} does not exist or "
+                f"templatebot's token cannot access it: {error}"
+            ),
+        )
+
+
+class DocverseAdminRoleMissingError(DocverseOrganizationError):
+    """Raised in preflight when templatebot lacks the ``admin`` role in the
+    Docverse organization a template's annotation names.
+
+    Docverse requires the ``admin`` role to create a project.
+
+    Parameters
+    ----------
+    org
+        The slug of the Docverse organization.
+    role
+        Templatebot's role in the organization, or `None` if it has none.
+    """
+
+    def __init__(self, *, org: str, role: OrgRole | None) -> None:
+        self.role = role
+        held = f"the {role.value} role" if role else "no role"
+        super().__init__(
+            org=org,
+            message=(
+                f"Templatebot needs the {OrgRole.admin.value} role in the "
+                f"Docverse organization {org} to create projects, but has "
+                f"{held} there."
+            ),
+        )
+
+
+class DocverseSlugTakenError(Exception):
+    """Raised in preflight when the slug of a new project already names a
+    project in its Docverse organization.
+
+    A soft-deleted project's slug counts as taken, because Docverse never
+    reuses it. This is found in preflight, so nothing has been created when
+    it is raised.
+
+    Parameters
+    ----------
+    org
+        The slug of the Docverse organization.
+    slug
+        The slug that is taken, which is the new repository's name.
+    deleted
+        Whether the project that holds the slug is soft-deleted.
+    """
+
+    def __init__(self, *, org: str, slug: str, deleted: bool) -> None:
+        self.org = org
+        self.slug = slug
+        self.deleted = deleted
+        holder = "a soft-deleted project" if deleted else "a project"
+        super().__init__(
+            f"The slug {slug} is already taken by {holder} in the Docverse "
+            f"organization {org}."
         )
 
 
@@ -317,8 +435,13 @@ class DocverseDocsRegistrar(DocsRegistrar):
         return None
 
     async def preflight(self, project: DocsProject) -> None:
-        """Check that the project is valid for Docverse and that service
-        discovery can locate the Docverse and Gafaelfawr APIs.
+        """Check that the project can be registered with Docverse.
+
+        The checks run in order, and the first that fails stops the
+        preflight: the project is valid for Docverse, service discovery can
+        locate the Docverse and Gafaelfawr APIs, the annotated organization
+        exists and templatebot's token can reach it, templatebot holds the
+        ``admin`` role in it, and the project's slug is free.
 
         Raises
         ------
@@ -328,6 +451,21 @@ class DocverseDocsRegistrar(DocsRegistrar):
         DocverseNotConfiguredError
             Raised if service discovery has no Docverse API or no Gafaelfawr
             ``v1`` API.
+        DocverseOrganizationUnavailableError
+            Raised if the organization does not exist or templatebot's token
+            cannot reach it.
+        DocverseAdminRoleMissingError
+            Raised if templatebot lacks the ``admin`` role in the
+            organization.
+        DocverseSlugTakenError
+            Raised if a project in the organization, live or soft-deleted,
+            already has the project's slug.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails any other way, such as a server error
+            that outlasts the retries.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
         rubin.repertoire.RepertoireError
             Raised if service discovery could not be consulted.
         """
@@ -342,6 +480,72 @@ class DocverseDocsRegistrar(DocsRegistrar):
             raise DocverseNotConfiguredError(
                 template_name=self._template_name, reason=str(e)
             ) from e
+        await self._check_organization()
+        await self._check_admin_role()
+        await self._check_slug_is_free(project)
+        self._logger.info("docs_preflight_passed", docverse_slug=project.slug)
+
+    async def _check_organization(self) -> None:
+        """Check that the annotated organization exists and templatebot's
+        token can reach it.
+
+        Raises
+        ------
+        DocverseOrganizationUnavailableError
+            Raised if Docverse answers that the organization does not exist
+            (404), or refuses templatebot's token (401) or templatebot's
+            access to the organization (403).
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails any other way.
+        """
+        org = self._settings.org
+        try:
+            await self._docverse_client.get_organization(org)
+        except DocverseApiError as e:
+            if e.status_code in _ORGANIZATION_UNAVAILABLE_STATUSES:
+                raise DocverseOrganizationUnavailableError(
+                    org=org, error=e
+                ) from e
+            raise
+
+    async def _check_admin_role(self) -> None:
+        """Check that templatebot holds the ``admin`` role in the annotated
+        organization, which Docverse requires to create a project.
+
+        Raises
+        ------
+        DocverseAdminRoleMissingError
+            Raised if templatebot has a lesser role in the organization, or
+            none.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails to list templatebot's organizations.
+        """
+        org = self._settings.org
+        role = await self._docverse_client.get_org_role(org)
+        if role != OrgRole.admin:
+            raise DocverseAdminRoleMissingError(org=org, role=role)
+
+    async def _check_slug_is_free(self, project: DocsProject) -> None:
+        """Check that no project in the annotated organization, not even a
+        soft-deleted one, already has the project's slug.
+
+        Raises
+        ------
+        DocverseSlugTakenError
+            Raised if a project, live or soft-deleted, has the slug.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails to answer with the project or a 404.
+        """
+        org = self._settings.org
+        existing = await self._docverse_client.get_project(
+            org=org, slug=project.slug
+        )
+        if existing is not None:
+            raise DocverseSlugTakenError(
+                org=org,
+                slug=project.slug,
+                deleted=existing.date_deleted is not None,
+            )
 
     async def register(
         self,
