@@ -267,8 +267,9 @@ class DocsRegistrar(ABC):
     """Register a new project's documentation with one docs platform.
 
     Project creation picks one implementation from the template's resolved
-    documentation settings. It calls `preflight` before anything is created
-    and `register` once the GitHub repository exists.
+    documentation settings. Before anything is created, it calls `preflight`
+    once and `preflight_project` for each repository name it tries. It calls
+    `register` once the GitHub repository exists.
     """
 
     platform: ClassVar[str]
@@ -296,9 +297,21 @@ class DocsRegistrar(ABC):
         """
 
     @abstractmethod
-    async def preflight(self, project: DocsProject) -> None:
-        """Check that the project can be registered, before anything is
+    async def preflight(self) -> None:
+        """Check that projects can be registered at all, before anything is
         created.
+
+        These checks don't depend on the project, so a creation runs them
+        once, however many repository names it tries.
+        """
+
+    @abstractmethod
+    async def preflight_project(self, project: DocsProject) -> None:
+        """Check that this project can be registered, before its repository
+        is created.
+
+        These checks depend on the project's slug, which is its repository
+        name, so a creation runs them again for each name it tries.
 
         Parameters
         ----------
@@ -373,7 +386,11 @@ class LtdDocsRegistrar(DocsRegistrar):
         # its slug, so the URL is known before registration.
         return f"https://{project.slug}.lsst.io/"
 
-    async def preflight(self, project: DocsProject) -> None:
+    async def preflight(self) -> None:
+        # LTD Keeper has nothing to check before the repository exists.
+        return
+
+    async def preflight_project(self, project: DocsProject) -> None:
         # LTD Keeper has nothing to check before the repository exists.
         return
 
@@ -452,20 +469,17 @@ class DocverseDocsRegistrar(DocsRegistrar):
         # Only Docverse knows the published URL, once the project exists.
         return None
 
-    async def preflight(self, project: DocsProject) -> None:
-        """Check that the project can be registered with Docverse.
+    async def preflight(self) -> None:
+        """Check that templatebot can create projects in the annotated
+        Docverse organization.
 
         The checks run in order, and the first that fails stops the
-        preflight: the project is valid for Docverse, service discovery can
-        locate the Docverse and Gafaelfawr APIs, the annotated organization
-        exists and templatebot's token can reach it, templatebot holds the
-        ``admin`` role in it, and the project's slug is free.
+        preflight: service discovery can locate the Docverse and Gafaelfawr
+        APIs, the annotated organization exists and templatebot's token can
+        reach it, and templatebot holds the ``admin`` role in it.
 
         Raises
         ------
-        pydantic.ValidationError
-            Raised if Docverse would reject the project's slug or title, for
-            example a title longer than Docverse allows.
         DocverseNotConfiguredError
             Raised if service discovery has no Docverse API or no Gafaelfawr
             ``v1`` API.
@@ -475,9 +489,6 @@ class DocverseDocsRegistrar(DocsRegistrar):
         DocverseAdminRoleMissingError
             Raised if templatebot lacks the ``admin`` role in the
             organization.
-        DocverseSlugTakenError
-            Raised if a project in the organization, live or soft-deleted,
-            already has the project's slug.
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails any other way, such as a server error
             that outlasts the retries.
@@ -487,10 +498,6 @@ class DocverseDocsRegistrar(DocsRegistrar):
         rubin.repertoire.RepertoireError
             Raised if service discovery could not be consulted.
         """
-        # The request model validates the slug and title the way Docverse
-        # does. Building it in register would only find an invalid project
-        # once its repository exists.
-        ProjectCreate(slug=project.slug, title=project.title)
         try:
             await self._docverse_client.get_api_url()
             await self._gafaelfawr_client.get_api_url()
@@ -500,6 +507,32 @@ class DocverseDocsRegistrar(DocsRegistrar):
             ) from e
         await self._check_organization()
         await self._check_admin_role()
+
+    async def preflight_project(self, project: DocsProject) -> None:
+        """Check that the project can be created in the annotated Docverse
+        organization.
+
+        The project must be valid for Docverse, and its slug must be free.
+
+        Raises
+        ------
+        pydantic.ValidationError
+            Raised if Docverse would reject the project's slug or title, for
+            example a title longer than Docverse allows.
+        DocverseSlugTakenError
+            Raised if a project in the organization, live or soft-deleted,
+            already has the project's slug.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails any other way, such as a server error
+            that outlasts the retries.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        """
+        # The request model validates the slug and title the way Docverse
+        # does. Building it in register would only find an invalid project
+        # once its repository exists.
+        ProjectCreate(slug=project.slug, title=project.title)
         await self._check_slug_is_free(project)
         self._logger.info("docs_preflight_passed", docverse_slug=project.slug)
 

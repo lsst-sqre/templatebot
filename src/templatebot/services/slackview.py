@@ -40,6 +40,7 @@ from templatebot.storage.slack.variablesmodal import (
 )
 from templatebot.templateannotation import TemplateAnnotationError
 
+from .alerts import request_alert_fields
 from .creationprogress import CreatedResources, ProjectCreationError
 from .docsregistration import (
     DocverseNotConfiguredError,
@@ -48,6 +49,7 @@ from .docsregistration import (
 )
 from .template import (
     NoFreeSerialNumberError,
+    SkippedSerialNumber,
     TemplateRenderError,
     TemplateService,
 )
@@ -268,10 +270,11 @@ class SlackViewService:
             )
             raise
         except DocverseSlugTakenError as e:
-            # The document's name is taken in Docverse, which preflight found
-            # before anything was created. Nothing is broken, so like an
-            # unknown author ID this is a warning and a message for the user,
-            # not an incident.
+            # The document name the user chose is taken in Docverse, which
+            # preflight found before anything was created. Nothing is broken,
+            # so like an unknown author ID this is a warning and a message
+            # for the user, not an incident. (Auto-numbered templates never
+            # get here: they move on to the next number instead.)
             await self._report_docverse_slug_taken(
                 error=e,
                 metadata=private_metadata,
@@ -291,9 +294,10 @@ class SlackViewService:
                 user_id=payload.user.id,
             )
         except NoFreeSerialNumberError as e:
-            # Every serial number tried was taken on GitHub, so nothing was
-            # created. Losing the request this way is no ordinary race, so
-            # the operators get the full alert with the numbers tried.
+            # Every serial number tried was taken, on GitHub or in Docverse,
+            # so nothing was created. Losing the request this way is no
+            # ordinary race, so the operators get the full alert with the
+            # numbers tried and why each was skipped.
             await self._report_abandoned_creation(
                 error=e,
                 metadata=private_metadata,
@@ -877,8 +881,8 @@ class SlackViewService:
         metadata: TemplateVariablesModalMetadata,
         modal_values: dict[str, str],
     ) -> tuple[str, list[SlackBlock]]:
-        """Compose the Slack message for a document name that is already in
-        use in Docverse.
+        """Compose the Slack message for a document name the user chose that
+        is already in use in Docverse.
 
         A soft-deleted project still holds its name, which would puzzle a
         user who can't find it, so the message explains that case.
@@ -899,9 +903,8 @@ class SlackViewService:
                 f"`{error.org}` organization."
             )
         detail = (
-            f"{text}\n\n{holder} No {noun} was created. If you chose this "
-            "name, try again with a different one; otherwise, please report "
-            "it in #dm-square.\n\nHere are the values you submitted, so you "
+            f"{text}\n\n{holder} No {noun} was created. Try again with a "
+            "different name.\n\nHere are the values you submitted, so you "
             "can paste them back in when you try again:"
         )
         return text, [
@@ -971,17 +974,21 @@ class SlackViewService:
         """Compose the Slack message for an auto-numbered document whose
         every serial number tried was taken.
 
-        The message names the repositories that were tried, so the user can
-        see the numbers were taken rather than lost, and hands the submitted
+        The message names the repositories that were tried and where each
+        name was already taken, on GitHub or in Docverse, so the user can see
+        the numbers were taken rather than lost, and hands the submitted
         values back for a retry.
         """
         noun = "file" if metadata.type == "file" else "project"
         text = "I couldn't find a free document number for your new document."
+        taken = "\n".join(
+            f"• `{skip.repository_name}`: {self._describe_skip_holder(skip)}"
+            for skip in error.skipped
+        )
         detail = (
             f"{text}\n\nI tried {_code_list(list(error.repository_names))}, "
-            "but GitHub already had a repository with each of those names "
-            f"in `{error.github_owner}`. No {noun} was created. "
-            f"{self._operator_follow_up()}"
+            f"but each name was already taken:\n\n{taken}\n\n"
+            f"No {noun} was created. {self._operator_follow_up()}"
             "\n\nHere are the values you submitted, so you can paste them "
             "back in when you try again:"
         )
@@ -989,6 +996,22 @@ class SlackViewService:
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
             self._submitted_values_block(modal_values),
         ]
+
+    def _describe_skip_holder(self, skip: SkippedSerialNumber) -> str:
+        """Say, in plain terms for the user, what already has the name of a
+        skipped serial number.
+        """
+        error = skip.error
+        if isinstance(error, GitHubRepoNameConflictError):
+            return (
+                f"a repository in the `{error.owner}` GitHub organization "
+                "already has this name"
+            )
+        holder = "a deleted project" if error.deleted else "a project"
+        return (
+            f"{holder} in the `{error.org}` organization on Docverse already "
+            "has this name"
+        )
 
     def _operator_follow_up(self) -> str:
         """Tell the user who will fix a problem only an operator can fix.
@@ -1049,7 +1072,10 @@ class SlackViewService:
             fields.append(
                 SlackTextField(
                     heading="Serial numbers tried",
-                    text=", ".join(cause.formatted_serial_numbers),
+                    text="\n".join(
+                        f"{skip.formatted_number}: {skip.summary}"
+                        for skip in cause.skipped
+                    ),
                 )
             )
         service_error = _service_error_type(cause)
@@ -1077,21 +1103,15 @@ class SlackViewService:
         metadata: TemplateVariablesModalMetadata,
         user_id: str,
     ) -> list[SlackBaseField]:
-        """Name the request an operator alert is about.
-
-        Every operator alert from this seam identifies the submission the
-        same way, whatever went wrong with it, so the status channel stays
-        skimmable.
+        """Name the request an operator alert is about, as every operator
+        alert about a submission does.
         """
-        return [
-            SlackTextField(heading="Template", text=metadata.template_name),
-            SlackTextField(heading="Type", text=metadata.type),
-            SlackTextField(
-                heading="Channel",
-                text=metadata.trigger_channel_id or "unknown",
-            ),
-            SlackTextField(heading="User", text=user_id),
-        ]
+        return request_alert_fields(
+            template_name=metadata.template_name,
+            template_type=metadata.type,
+            channel_id=metadata.trigger_channel_id,
+            user_id=user_id,
+        )
 
     async def _report_to_user(
         self,
