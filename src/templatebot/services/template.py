@@ -33,6 +33,20 @@ from templatebot.storage.slack.blockkit import (
     SlackSectionBlock,
 )
 from templatebot.storage.slack.variablesmodal import TemplateVariablesModal
+from templatebot.templateannotation import (
+    DocverseDocsSettings,
+    LtdDocsSettings,
+    TemplateAnnotationError,
+    load_docs_settings,
+)
+
+from .docsregistration import (
+    DocsProject,
+    DocsRegistrar,
+    DocsSite,
+    DocverseNotConfiguredError,
+    LtdDocsRegistrar,
+)
 
 __all__ = ["RenderedProject", "TemplateRenderError", "TemplateService"]
 
@@ -307,6 +321,13 @@ class TemplateService:
         TemplateRenderError
             Raised if the template fails to render. Nothing has been created
             when this is raised.
+        templatebot.templateannotation.TemplateAnnotationError
+            Raised if the template's ``templatebot`` annotation is invalid.
+            Nothing has been created when this is raised.
+        DocverseNotConfiguredError
+            Raised if the template registers its documentation with Docverse,
+            which this environment cannot do. Nothing has been created when
+            this is raised.
         templatebot.storage.authordb.AuthorNotFoundError
             Raised if the author database has no entry for the submitted
             author ID.
@@ -319,11 +340,17 @@ class TemplateService:
             text="I'm creating your new project...",
         )
 
-        # Values for the repository creation. We'll set this when possible
-        # during the pre-processing steps.
-        github_owner: str | None = None
-        github_name: str | None = None
-        github_homepage_url: str | None = None
+        # Preflight: the template's annotation decides where its
+        # documentation is registered. It doesn't depend on the submitted
+        # values, so an invalid annotation is found before any other work.
+        docs_registrar = self._create_docs_registrar(
+            template=template, git_ref=git_ref
+        )
+
+        # Values for the repository creation. We'll set these during the
+        # pre-processing steps.
+        github_owner: str
+        github_name: str
         github_description: str | None = None
 
         # Preprocessing steps. First convert values from the Slack modal into
@@ -343,11 +370,8 @@ class TemplateService:
         # the same trigger message.
         await self._expand_author_id_variable(template_values)
 
-        # Variables for LSST the Docs registration
-        ltd_slug: str | None = None
-        ltd_title: str | None = None
-        github_repo_url: str | None = None
-
+        # Derive the repository's name and description. The documentation
+        # platform was decided by the annotation above, not here.
         if template.name.startswith("technote_"):
             # Handle preprocessing steps for technotes. These have
             # automatically assigned repository/serial numbers
@@ -357,11 +381,7 @@ class TemplateService:
                 f"{template_values['series'].lower()}"
                 f"-{template_values['serial_number']}"
             )
-            github_homepage_url = f"https://{github_name}.lsst.io/"
             github_description = template_values["title"]
-
-            ltd_slug = github_name
-            ltd_title = template_values["title"]
 
         elif template.name == "latex_lsstdoc":
             # Preprocessing steps for change control documents hosted in
@@ -387,11 +407,7 @@ class TemplateService:
             template_values["serial_number"] = serial_number
             github_owner = template_values["github_org"]
             github_name = f"{series.lower()}-{serial_number}"
-            github_homepage_url = f"https://{github_name}.lsst.io/"
             github_description = template_values["title"]
-
-            ltd_slug = github_name
-            ltd_title = template_values["title"]
 
         elif template.name == "test_report":
             # In test_report templates the series and serial_number are
@@ -401,11 +417,7 @@ class TemplateService:
                 f"{template_values['serial_number']}"
             )
             github_owner = template_values["github_org"]
-            github_homepage_url = f"https://{github_name}.lsst.io/"
             github_description = template_values["title"]
-
-            ltd_slug = github_name
-            ltd_title = template_values["title"]
 
         elif template.name == "stack_package":
             github_name = template_values["package_name"]
@@ -423,6 +435,16 @@ class TemplateService:
             elif "description" in template_values:
                 github_description = template_values["description"]
 
+        # The documentation project is named for the repository. Document
+        # templates have a title; any other template falls back to the
+        # repository's description or name.
+        docs_project = DocsProject(
+            slug=github_name,
+            title=template_values.get("title")
+            or github_description
+            or github_name,
+        )
+
         # The rendered tree lives in this directory from the preflight render
         # until it has been pushed.
         with TemporaryDirectory() as tmp_dir:
@@ -438,6 +460,8 @@ class TemplateService:
                 git_ref=git_ref,
                 work_dir=work_dir,
             )
+            if docs_registrar is not None:
+                await docs_registrar.preflight(docs_project)
 
             # Create the repository on GitHub
             f = self._github_client_factory
@@ -451,30 +475,20 @@ class TemplateService:
                 logger=self._logger,
             )
             github_repo_info = await github_repo.create_repo(
-                homepage=github_homepage_url,
+                homepage=docs_registrar.repository_homepage(docs_project)
+                if docs_registrar is not None
+                else None,
                 description=github_description,
             )
             github_repo_url = github_repo_info["html_url"]
-
-            if (
-                ltd_slug is not None
-                and ltd_title is not None
-                and github_repo_url is not None
-            ):
-                ltd_info = await self._ltd_client.register_ltd_product(
-                    slug=ltd_slug,
-                    title=ltd_title,
-                    github_repo=github_repo_url,
-                    main_mode="lsst_doc"
-                    if template.name in ("latex_lsstdoc", "test_report")
-                    else "git_refs",
-                )
-                self._logger.info(
-                    "Registered project on LSST the Docs", ltd_info=ltd_info
-                )
-
             if github_repo_url is None:
                 raise RuntimeError("No GitHub repository URL was created.")
+
+            docs_site: DocsSite | None = None
+            if docs_registrar is not None:
+                docs_site = await docs_registrar.register(
+                    docs_project, github_repo_url=github_repo_url
+                )
 
             # The pushed tree must come from the same template values as the
             # repository that was created. Nothing changes them yet, but if
@@ -500,15 +514,13 @@ class TemplateService:
                 text=SlackMrkdwnTextObject(text="Your new project is ready!")
             )
         )
-        if ltd_slug is not None:
+        if docs_site is not None:
             reply_blocks.append(
                 SlackSectionBlock(
                     fields=[
                         SlackMrkdwnTextObject(text="*Web page:*"),
                         SlackMrkdwnTextObject(text="*Repository:*"),
-                        SlackMrkdwnTextObject(
-                            text=github_homepage_url or "Unavailable"
-                        ),
+                        SlackMrkdwnTextObject(text=docs_site.published_url),
                         SlackMrkdwnTextObject(
                             text=github_repo_url or "Unavailable"
                         ),
@@ -556,6 +568,60 @@ class TemplateService:
             blocks=reply_blocks,
             log_context={"github_repo_url": github_repo_url},
         )
+
+    def _create_docs_registrar(
+        self, *, template: ProjectTemplate, git_ref: str
+    ) -> DocsRegistrar | None:
+        """Pick the docs registration for a template's projects.
+
+        Parameters
+        ----------
+        template
+            The project template, whose annotation (or, without one, whose
+            name) decides the documentation platform.
+        git_ref
+            The git ref of the templates repository, for logging.
+
+        Returns
+        -------
+        DocsRegistrar or None
+            The registration for the template's documentation platform, or
+            `None` if its projects get no documentation registration.
+
+        Raises
+        ------
+        templatebot.templateannotation.TemplateAnnotationError
+            Raised if the template's ``templatebot`` annotation is invalid.
+        DocverseNotConfiguredError
+            Raised if the template registers with Docverse.
+        """
+        logger = self._logger.bind(template=template.name, git_ref=git_ref)
+        try:
+            settings = load_docs_settings(template)
+        except TemplateAnnotationError as e:
+            # Warning rather than error: the view service's seam logs the
+            # abandoned creation itself at error level.
+            logger.warning("template_annotation_invalid", error=str(e))
+            raise
+
+        registrar: DocsRegistrar | None
+        match settings:
+            case LtdDocsSettings():
+                registrar = LtdDocsRegistrar(
+                    ltd_client=self._ltd_client,
+                    settings=settings,
+                    logger=self._logger,
+                )
+            case DocverseDocsSettings():
+                # Templatebot cannot register projects with Docverse yet.
+                raise DocverseNotConfiguredError(template_name=template.name)
+            case None:
+                registrar = None
+        logger.info(
+            "docs_platform_resolved",
+            docs_platform=registrar.platform if registrar else None,
+        )
+        return registrar
 
     async def create_file_from_template(
         self,

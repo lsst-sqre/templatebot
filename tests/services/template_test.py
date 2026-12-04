@@ -20,11 +20,13 @@ from pydantic import SecretStr
 from structlog.testing import capture_logs
 from templatekit.repo import FileTemplate, ProjectTemplate
 
+from templatebot.services.docsregistration import DocverseNotConfiguredError
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorNotFoundError
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.slack import SlackWebApiClient
+from templatebot.templateannotation import TemplateAnnotationError
 
 CHANNEL_ID = "C12345678"
 MESSAGE_TS = "1234567890.123456"
@@ -255,6 +257,28 @@ def make_service(
             logger=logger,
         ),
     )
+
+
+def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
+    """Mock the LTD Keeper calls behind ``LtdClient.register_ltd_product``.
+
+    Returns
+    -------
+    respx.Route
+        The product registration route, whose requests carry the product's
+        slug, title, repository and main mode.
+    """
+    product_url = f"https://keeper.lsst.codes/products/{slug}"
+    respx_mock.get("https://keeper.lsst.codes/token").mock(
+        return_value=httpx.Response(200, json={"token": "ltd-token"})
+    )
+    route = respx_mock.post("https://keeper.lsst.codes/products/").mock(
+        return_value=httpx.Response(201, headers={"Location": product_url})
+    )
+    respx_mock.get(product_url).mock(
+        return_value=httpx.Response(200, json={"slug": slug})
+    )
+    return route
 
 
 async def create_project(
@@ -533,30 +557,6 @@ def mock_author(httpx2_mock: respx.MockRouter) -> None:
             },
         )
     )
-
-
-def mock_ltd_keeper(
-    httpx2_mock: respx.MockRouter, *, slug: str
-) -> respx.Route:
-    """Mock the LTD Keeper calls behind ``LtdClient.register_ltd_product``.
-
-    Returns
-    -------
-    respx.Route
-        The product registration route, whose requests carry the product's
-        slug, title, repository and main mode.
-    """
-    product_url = f"https://keeper.lsst.codes/products/{slug}"
-    httpx2_mock.get("https://keeper.lsst.codes/token").mock(
-        return_value=httpx.Response(200, json={"token": "ltd-token"})
-    )
-    route = httpx2_mock.post("https://keeper.lsst.codes/products/").mock(
-        return_value=httpx.Response(201, headers={"Location": product_url})
-    )
-    httpx2_mock.get(product_url).mock(
-        return_value=httpx.Response(200, json={"slug": slug})
-    )
-    return route
 
 
 @pytest.mark.asyncio
@@ -913,3 +913,259 @@ async def test_latex_template_gets_the_texmf_submodule_after_first_push(
     assert [module["url"] for module in git_clone.repo.submodules] == [
         "https://github.com/lsst/lsst-texmf.git"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_ltd_annotation_sets_the_main_mode(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A template annotated ``platform: ltd`` registers with LTD Keeper in
+    the annotated main mode, even though no name rule would register it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    ltd_route = mock_ltd_keeper(respx_mock, slug="testdoc")
+
+    await create_project(
+        template="ltd_annotated",
+        github_client=github_client,
+        modal_values={
+            "name": "testdoc",
+            "title": "A test document",
+            "github_org": "lsst-sqre",
+        },
+    )
+
+    assert ltd_route.call_count == 1
+    product = json.loads(ltd_route.calls[0].request.content)
+    assert product["main_mode"] == "lsst_doc"
+    assert product["slug"] == "testdoc"
+    assert product["title"] == "A test document"
+    assert product["doc_repo"] == "https://github.com/lsst-sqre/testdoc"
+    assert [repo["homepage"] for repo in github_client.created] == [
+        "https://testdoc.lsst.io/"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_docverse_annotation_fails_preflight_as_not_configured(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A Docverse-annotated template can't be registered yet, so it fails in
+    preflight with nothing created, and without falling back to LTD Keeper
+    as its ``technote_*`` name would have.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with pytest.raises(DocverseNotConfiguredError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values={"title": "A Docverse technote", "Series": "test"},
+        )
+
+    assert exc_info.value.template_name == "technote_docverse"
+    assert "not configured" in str(exc_info.value)
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    assert renderer.calls == []
+    # The opening status update is the only HTTP request: in particular,
+    # nothing reached LTD Keeper.
+    assert {call.request.url.host for call in respx_mock.calls} == {
+        "slack.com"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_invalid_annotation_fails_before_anything_is_created(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A template with an invalid ``templatebot`` block fails in preflight,
+    rather than falling back to the LTD Keeper registration its
+    ``technote_*`` name would get.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs, pytest.raises(TemplateAnnotationError):
+        await create_project(
+            template="technote_invalid_annotation",
+            github_client=github_client,
+            modal_values={"title": "A technote", "Series": "test"},
+            git_ref="tickets/DM-00000",
+        )
+
+    assert github_client.created == []
+    assert git_clone.pushes == []
+    assert renderer.calls == []
+    assert {call.request.url.host for call in respx_mock.calls} == {
+        "slack.com"
+    }
+    events = [
+        entry
+        for entry in logs
+        if entry["event"] == "template_annotation_invalid"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["template"] == "technote_invalid_annotation"
+    assert events[0]["git_ref"] == "tickets/DM-00000"
+    assert "hugo" in events[0]["error"]
+
+
+@dataclass(frozen=True)
+class LegacyDocsCase:
+    """An unannotated document template that registers with LTD Keeper by
+    its name.
+    """
+
+    template_name: str
+    """The template's name, which is what the legacy rule looks at."""
+
+    modal_values: dict[str, str]
+    """The modal values to submit for it."""
+
+    slug: str
+    """The repository name, which is also the LTD product slug."""
+
+    main_mode: str
+    """The LTD main mode the legacy rule gives it."""
+
+
+LEGACY_DOCS_CASES = [
+    pytest.param(
+        LegacyDocsCase(
+            template_name="technote_rst",
+            modal_values={"title": "A technote", "Series": "test"},
+            slug="testn-001",
+            main_mode="git_refs",
+        ),
+        id="technote",
+    ),
+    pytest.param(
+        LegacyDocsCase(
+            template_name="latex_lsstdoc",
+            modal_values={
+                "title": "A change-controlled document",
+                "Series": "test",
+                "serial_number": "042",
+            },
+            slug="testn-042",
+            main_mode="lsst_doc",
+        ),
+        id="latex_lsstdoc",
+    ),
+    pytest.param(
+        LegacyDocsCase(
+            template_name="test_report",
+            modal_values={
+                "title": "A test report",
+                "Series": "test",
+                "serial_number": "042",
+            },
+            slug="testn-042",
+            main_mode="lsst_doc",
+        ),
+        id="test_report",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize("case", LEGACY_DOCS_CASES)
+async def test_unannotated_document_registers_with_ltd_as_before(
+    case: LegacyDocsCase,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """An unannotated ``technote_*``, ``latex_lsstdoc`` or ``test_report``
+    template registers with LTD Keeper exactly as before: the repository
+    gets the lsst.io homepage, the product gets the legacy main mode, and
+    the reply links the web page.
+    """
+    # The technote_rst test data has no annotation and every variable the
+    # three document paths read; copy it under each template's name.
+    template_dir = tmp_path / case.template_name
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "technote_rst", template_dir
+    )
+    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    ltd_route = mock_ltd_keeper(respx_mock, slug=case.slug)
+
+    await create_project(
+        template=ProjectTemplate(str(template_dir)),
+        github_client=github_client,
+        modal_values=case.modal_values,
+    )
+
+    homepage = f"https://{case.slug}.lsst.io/"
+    repo_url = f"https://github.com/lsst-sqre-testing/{case.slug}"
+    assert github_client.created == [
+        {
+            "name": case.slug,
+            "auto_init": False,
+            "has_projects": False,
+            "has_wiki": False,
+            "allow_squash_merge": False,
+            "allow_merge_commit": True,
+            "allow_rebase_merge": False,
+            "delete_branch_on_merge": True,
+            "homepage": homepage,
+            "description": case.modal_values["title"],
+        }
+    ]
+    assert ltd_route.call_count == 1
+    assert json.loads(ltd_route.calls[0].request.content) == {
+        "title": case.modal_values["title"],
+        "slug": case.slug,
+        "doc_repo": repo_url,
+        "main_mode": case.main_mode,
+        "bucket_name": "lsst-the-docs",
+        "root_domain": "lsst.io",
+        "root_fastly_domain": "n.global-ssl.fastly.net",
+    }
+    reply = slack_route.calls[-1].request.content.decode()
+    assert "Web page:" in reply
+    assert homepage in reply
+    assert repo_url in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_unannotated_non_document_gets_no_registration(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """Any other unannotated template gets no documentation registration:
+    no LTD Keeper request, no homepage, and no web page in the reply.
+    """
+    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    await create_project(github_client=github_client, modal_values=None)
+
+    assert [repo["name"] for repo in github_client.created] == ["testapp"]
+    assert "homepage" not in github_client.created[0]
+    assert {call.request.url.host for call in respx_mock.calls} == {
+        "slack.com"
+    }
+    assert "Web page:" not in slack_route.calls[-1].request.content.decode()

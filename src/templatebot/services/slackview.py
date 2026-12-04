@@ -35,7 +35,9 @@ from templatebot.storage.slack.blockkit import (
 from templatebot.storage.slack.variablesmodal import (
     TemplateVariablesModalMetadata,
 )
+from templatebot.templateannotation import TemplateAnnotationError
 
+from .docsregistration import DocverseNotConfiguredError
 from .template import TemplateRenderError, TemplateService
 
 AUTHOR_LIST_URL = (
@@ -170,6 +172,32 @@ class SlackViewService:
                 metadata=private_metadata,
                 user_id=payload.user.id,
                 user_message=self._format_template_render_error_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except TemplateAnnotationError as e:
+            # The template's templatebot annotation is invalid, which
+            # preflight found before anything was created. Like a render
+            # failure, it is a template bug: the operator alert carries the
+            # validation error so someone can fix the annotation.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_template_annotation_error_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except DocverseNotConfiguredError as e:
+            # The template is fine, but this environment can't register its
+            # documentation. That is a setup problem for the operators.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_docverse_not_configured_message(
                     metadata=private_metadata, modal_values=modal_values
                 ),
             )
@@ -441,14 +469,11 @@ class SlackViewService:
         """
         noun = "file" if metadata.type == "file" else "project"
         text = f"The `{metadata.template_name}` template failed to render."
-        if self._slack_alert_client is not None:
-            follow_up = "The templatebot operators have been notified."
-        else:
-            follow_up = "Please report it in #dm-square so it can be fixed."
         detail = (
             f"{text}\n\nNo {noun} was created. The problem is in the "
             "template itself, not in the values you entered, so trying "
-            f"again won't help until the template is fixed. {follow_up}"
+            "again won't help until the template is fixed. "
+            f"{self._operator_follow_up()}"
             "\n\nHere are the values you submitted, so you can paste them "
             "back in once the template is fixed:"
         )
@@ -456,6 +481,76 @@ class SlackViewService:
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
             self._submitted_values_block(modal_values),
         ]
+
+    def _format_template_annotation_error_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a template whose ``templatebot``
+        annotation is invalid.
+
+        Like a render failure, this is a fault in the template that the user
+        cannot fix, so the message says that retrying won't help and hands
+        the submitted values back for a retry once the template is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = f"The `{metadata.template_name}` template is misconfigured."
+        detail = (
+            f"{text}\n\nIts `templatebot` settings in `templatekit.yaml` "
+            "are invalid, so I can't tell where to publish its "
+            f"documentation. No {noun} was created. The problem is in the "
+            "template itself, not in the values you entered, so trying "
+            "again won't help until the template is fixed. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once the template is fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _format_docverse_not_configured_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a Docverse-annotated template in an
+        environment that cannot register projects with Docverse.
+
+        Neither the user nor the template is at fault: templatebot's own
+        setup is missing, which only operators can fix.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The `{metadata.template_name}` template publishes its "
+            "documentation with Docverse, but Docverse registration isn't "
+            "configured for templatebot here."
+        )
+        detail = (
+            f"{text}\n\nNo {noun} was created. This is a setup problem for "
+            "the templatebot operators, not something you can fix. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once it's fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _operator_follow_up(self) -> str:
+        """Tell the user who will fix a problem only an operator can fix.
+
+        It only claims operators were notified when an alert webhook is
+        configured; otherwise it asks the user to report the problem.
+        """
+        if self._slack_alert_client is not None:
+            return "The templatebot operators have been notified."
+        return "Please report it in #dm-square so it can be fixed."
 
     def _format_operator_alert(
         self,

@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.constants import TEMPLATE_VARIABLES_MODAL_CALLBACK_ID
+from templatebot.services.docsregistration import DocverseNotConfiguredError
 from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import TemplateRenderError, TemplateService
 from templatebot.storage.authordb import AuthorServiceError
@@ -26,6 +27,7 @@ from templatebot.storage.slack import SlackWebApiClient
 from templatebot.storage.slack.variablesmodal import (
     TemplateVariablesModalMetadata,
 )
+from templatebot.templateannotation import TemplateAnnotationError
 from tests.services.template_test import (
     CHANNEL_ID,
     CHAT_UPDATE_URL,
@@ -832,3 +834,171 @@ async def test_broken_template_is_logged_as_an_abandoned_creation(
     assert markers[0]["error_type"] == "TemplateRenderError"
     assert markers[0]["template"] == "technote_broken"
     assert markers[0]["user"] == USER_ID
+
+
+async def submit_project(
+    template_name: str,
+    *,
+    github_client: FakeGitHubClient,
+    modal_values: dict[str, str],
+    alert_webhook: str | None = None,
+) -> None:
+    """Submit a project modal for a template from the test data."""
+    await submit_view(
+        template=ProjectTemplate(
+            str(TEMPLATES_DIR / "project_templates" / template_name)
+        ),
+        github_client=github_client,
+        metadata=make_metadata(
+            template_name=template_name, template_type="project"
+        ),
+        modal_values=modal_values,
+        alert_webhook=alert_webhook,
+    )
+
+
+async def submit_misannotated_technote(
+    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a technote modal for a template with an invalid annotation."""
+    await submit_project(
+        "technote_invalid_annotation",
+        github_client=github_client,
+        modal_values={"title": "A misannotated technote", "Series": "test"},
+        alert_webhook=alert_webhook,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_invalid_annotation_tells_the_user_the_template_is_misconfigured(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """An invalid ``templatebot`` block is a template bug found in preflight,
+    so the user hears that the template is misconfigured, that nothing was
+    created, and that retrying won't help -- and that operators know.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(TemplateAnnotationError):
+        await submit_misannotated_technote(
+            github_client, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "technote_invalid_annotation" in report
+    assert "misconfigured" in report
+    assert "No project was created" in report
+    assert "won't help" in report
+    assert "operators have been notified" in report
+    # The submitted modal values, dumped for the user to paste back later.
+    assert "A misannotated technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_invalid_annotation_without_a_webhook_asks_for_a_report(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """With no alert webhook nobody has been notified, so the message asks
+    the user to report the misconfigured template instead.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with pytest.raises(TemplateAnnotationError):
+        await submit_misannotated_technote(FakeGitHubClient())
+
+    report = route.calls[-1].request.content.decode()
+    assert "misconfigured" in report
+    assert "operators have been notified" not in report
+    assert "#dm-square" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_invalid_annotation_alerts_the_operator_with_the_exception(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator gets the abandoned-creation alert carrying the
+    validation error, so the annotation can be fixed.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with capture_logs() as logs, pytest.raises(TemplateAnnotationError):
+        await submit_misannotated_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "Abandoned" in alert
+    assert "TemplateAnnotationError" in alert
+    assert "hugo" in alert
+    assert "technote_invalid_annotation" in alert
+    assert CHANNEL_ID in alert
+    assert USER_ID in alert
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "TemplateAnnotationError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_docverse_not_configured_tells_the_user_nothing_was_created(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A Docverse-annotated template fails in preflight because Docverse
+    registration isn't configured, which is a setup problem for operators:
+    the user is told so, and that nothing was created.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(DocverseNotConfiguredError):
+        await submit_project(
+            "technote_docverse",
+            github_client=github_client,
+            modal_values={"title": "A Docverse technote", "Series": "test"},
+            alert_webhook=ALERT_WEBHOOK_URL,
+        )
+
+    assert github_client.created == []
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "technote_docverse" in report
+    assert "Docverse" in report
+    assert "isn't configured" in report
+    assert "No project was created" in report
+    assert "operators have been notified" in report
+    assert "A Docverse technote" in report
+    assert "Sorry, something went wrong" not in report
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "DocverseNotConfiguredError" in alert
+    assert "technote_docverse" in alert
