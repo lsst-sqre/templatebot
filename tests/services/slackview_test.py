@@ -27,7 +27,11 @@ from templatebot.services.docsregistration import (
     DocverseOrganizationUnavailableError,
 )
 from templatebot.services.slackview import SlackViewService
-from templatebot.services.template import TemplateRenderError, TemplateService
+from templatebot.services.template import (
+    NoFreeSerialNumberError,
+    TemplateRenderError,
+    TemplateService,
+)
 from templatebot.storage.authordb import AuthorServiceError
 from templatebot.storage.docverseclient import DocverseApiError
 from templatebot.storage.repo import RepoManager
@@ -47,6 +51,7 @@ from tests.services.template_test import (
     LTD_MODAL_VALUES,
     LTD_REPO_URL,
     MESSAGE_TS,
+    MODAL_VALUES,
     OK,
     TEMPLATES_DIR,
     FakeGitClone,
@@ -1691,3 +1696,190 @@ async def test_preflight_failure_still_says_nothing_was_created(
     assert len(markers) == 1
     assert markers[0]["error_type"] == "DocverseApiError"
     assert "failed_step" not in markers[0]
+
+
+async def submit_technote(
+    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+) -> None:
+    """Submit a technote modal for the unannotated ``technote_rst``
+    template, which registers with LSST the Docs.
+    """
+    await submit_project(
+        "technote_rst",
+        github_client=github_client,
+        modal_values=dict(TECHNOTE_MODAL_VALUES),
+        alert_webhook=alert_webhook,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_recovered_serial_number_race_alerts_no_one(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A technote number taken by another creation is an ordinary race:
+    the technote is created with the next number and the user gets the
+    usual reply, without an operator alert.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testn-001"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_ltd_keeper(respx_mock, slug="testn-002")
+
+    await submit_technote(github_client, alert_webhook=ALERT_WEBHOOK_URL)
+
+    assert alert_route.call_count == 0
+    report = route.calls[-1].request.content.decode()
+    assert "Your new project is ready!" in report
+    assert "https://github.com/lsst-sqre-testing/testn-002" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_no_free_serial_number_tells_the_user_nothing_was_created(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """When every technote number tried is taken, the user hears that no
+    free number was found, which numbers were tried, and that nothing was
+    created, and the error propagates.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testn-001", "testn-002", "testn-003"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(NoFreeSerialNumberError):
+        await submit_technote(github_client, alert_webhook=ALERT_WEBHOOK_URL)
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "free document number" in report
+    assert "`testn-001`, `testn-002` and `testn-003`" in report
+    assert "No project was created" in report
+    assert "operators have been notified" in report
+    assert "A test technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator gets the abandoned-creation alert, with the serial
+    numbers that were tried, and the marker log records the error.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testn-001", "testn-002", "testn-003"}
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with capture_logs() as logs, pytest.raises(NoFreeSerialNumberError):
+        await submit_technote(github_client, alert_webhook=ALERT_WEBHOOK_URL)
+
+    assert alert_route.call_count == 1
+    request = alert_route.calls[-1].request
+    fields = alert_fields(request)
+    assert fields["Template"] == "technote_rst"
+    assert fields["Serial numbers tried"] == "001, 002, 003"
+    alert = request.content.decode()
+    assert "Abandoned" in alert
+    assert "NoFreeSerialNumberError" in alert
+    assert "testn-001, testn-002, testn-003" in alert
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "NoFreeSerialNumberError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_taken_repository_name_tells_the_user_it_exists(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A repository name the user chose that already exists on GitHub stops
+    the creation: the user hears that the name exists and that nothing was
+    created, and the submission ends without an error.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testapp"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    await submit_project(
+        "safir_fastapi_app",
+        github_client=github_client,
+        modal_values=dict(MODAL_VALUES),
+    )
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "repository name `testapp` already exists" in report
+    assert "`lsst-sqre`" in report
+    assert "No project was created" in report
+    assert "different name" in report
+    assert "A test application." in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_taken_repository_name_logs_a_warning_without_an_alert(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A taken name the user chose is theirs to change, so it is logged as
+    a warning naming the repository, without an operator alert or an
+    abandoned-creation marker.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testapp"}
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with capture_logs() as logs:
+        await submit_project(
+            "safir_fastapi_app",
+            github_client=github_client,
+            modal_values=dict(MODAL_VALUES),
+            alert_webhook=ALERT_WEBHOOK_URL,
+        )
+
+    assert alert_route.call_count == 0
+    events = [
+        entry for entry in logs if entry["event"] == "github_repo_name_taken"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["template"] == "safir_fastapi_app"
+    assert events[0]["user"] == USER_ID
+    assert events[0]["github_repo"] == "lsst-sqre/testapp"
+    assert not [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]

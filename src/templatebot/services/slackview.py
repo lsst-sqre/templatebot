@@ -22,6 +22,7 @@ from templatebot.storage.authordb import (
 )
 from templatebot.storage.docverseclient import DocverseApiError
 from templatebot.storage.gafaelfawrclient import GafaelfawrApiError
+from templatebot.storage.githubrepo import GitHubRepoNameConflictError
 from templatebot.storage.repo import RepoManager
 from templatebot.storage.slack import (
     SlackApiError,
@@ -45,7 +46,11 @@ from .docsregistration import (
     DocverseOrganizationError,
     DocverseSlugTakenError,
 )
-from .template import TemplateRenderError, TemplateService
+from .template import (
+    NoFreeSerialNumberError,
+    TemplateRenderError,
+    TemplateService,
+)
 
 AUTHOR_LIST_URL = (
     "https://docs.google.com/spreadsheets/d/"
@@ -88,6 +93,16 @@ def _service_error_type(error: Exception) -> tuple[str, str] | None:
             return None
 
 
+def _code_list(items: list[str]) -> str:
+    """Join items as inline code in a sentence, such as ``a``, ``b`` and
+    ``c``.
+    """
+    quoted = [f"`{item}`" for item in items]
+    if len(quoted) <= 1:
+        return "".join(quoted)
+    return f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+
+
 class SlackViewService:
     """A service for handling Slack view interactions."""
 
@@ -123,7 +138,7 @@ class SlackViewService:
         if payload.view["callback_id"] == TEMPLATE_VARIABLES_MODAL_CALLBACK_ID:
             await self._handle_template_render(payload)
 
-    async def _handle_template_render(  # noqa: C901
+    async def _handle_template_render(  # noqa: C901 PLR0912
         self, payload: SquarebotSlackViewSubmissionValue
     ) -> None:
         """Handle the submission of a template variables modal to create
@@ -263,6 +278,33 @@ class SlackViewService:
                 modal_values=modal_values,
                 user_id=payload.user.id,
             )
+        except GitHubRepoNameConflictError as e:
+            # The repository name the user chose already exists on GitHub,
+            # which refused to create it, so nothing was created. Like a
+            # taken Docverse slug, the fix is the user's: a warning and a
+            # message for them, not an incident. (Auto-numbered templates
+            # never get here: they move on to the next number instead.)
+            await self._report_github_repo_name_taken(
+                error=e,
+                metadata=private_metadata,
+                modal_values=modal_values,
+                user_id=payload.user.id,
+            )
+        except NoFreeSerialNumberError as e:
+            # Every serial number tried was taken on GitHub, so nothing was
+            # created. Losing the request this way is no ordinary race, so
+            # the operators get the full alert with the numbers tried.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_no_free_serial_number_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
+                ),
+            )
+            raise
         except ProjectCreationError as e:
             # A step failed after the GitHub repository was created, and
             # nothing is rolled back. The user must not hear that nothing
@@ -867,6 +909,87 @@ class SlackViewService:
             self._submitted_values_block(modal_values),
         ]
 
+    async def _report_github_repo_name_taken(
+        self,
+        *,
+        error: GitHubRepoNameConflictError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+        user_id: str,
+    ) -> None:
+        """Tell the user the repository name they chose already exists on
+        GitHub.
+
+        Nothing is broken, so this is logged as a warning, without an
+        operator alert.
+
+        Parameters
+        ----------
+        error
+            GitHub's refusal, carrying the owner and the name.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        modal_values
+            The values the user submitted, echoed back so they can be pasted
+            into a retry.
+        user_id
+            The Slack ID of the user whose submission was stopped.
+        """
+        self._logger.warning(
+            "github_repo_name_taken",
+            template=metadata.template_name,
+            template_type=metadata.type,
+            channel=metadata.trigger_channel_id,
+            message_ts=metadata.trigger_message_ts,
+            user=user_id,
+            github_repo=f"{error.owner}/{error.name}",
+        )
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The repository name `{error.name}` already exists in the "
+            f"`{error.owner}` GitHub organization."
+        )
+        detail = (
+            f"{text}\n\nNo {noun} was created. Try again with a different "
+            "name.\n\nHere are the values you submitted, so you can paste "
+            "them back in when you try again:"
+        )
+        blocks: list[SlackBlock] = [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _format_no_free_serial_number_message(
+        self,
+        *,
+        error: NoFreeSerialNumberError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for an auto-numbered document whose
+        every serial number tried was taken.
+
+        The message names the repositories that were tried, so the user can
+        see the numbers were taken rather than lost, and hands the submitted
+        values back for a retry.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = "I couldn't find a free document number for your new document."
+        detail = (
+            f"{text}\n\nI tried {_code_list(list(error.repository_names))}, "
+            "but GitHub already had a repository with each of those names "
+            f"in `{error.github_owner}`. No {noun} was created. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in when you try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
     def _operator_follow_up(self) -> str:
         """Tell the user who will fix a problem only an operator can fix.
 
@@ -920,6 +1043,13 @@ class SlackViewService:
                 SlackTextField(heading=heading, text=text)
                 for heading, text in self._describe_created_resources(
                     error.created
+                )
+            )
+        if isinstance(cause, NoFreeSerialNumberError):
+            fields.append(
+                SlackTextField(
+                    heading="Serial numbers tried",
+                    text=", ".join(cause.formatted_serial_numbers),
                 )
             )
         service_error = _service_error_type(cause)
