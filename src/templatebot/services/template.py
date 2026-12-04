@@ -20,6 +20,7 @@ from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 
 from templatebot.storage.authordb import AuthorDb
 from templatebot.storage.docverseclient import DocverseClient
+from templatebot.storage.gafaelfawrclient import GafaelfawrClient
 from templatebot.storage.gitclone import GitClone
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.githubrepo import GitHubRepo
@@ -142,6 +143,10 @@ class TemplateService:
         The Docverse client, or `None` if this environment cannot register
         projects with Docverse (no Gafaelfawr token or no service
         discovery). Docverse-annotated templates then fail in preflight.
+    gafaelfawr_client
+        The Gafaelfawr GitHub project client, or `None` if this environment
+        cannot provision GitHub projects (no Gafaelfawr token or no service
+        discovery). Docverse-annotated templates then fail in preflight.
     """
 
     def __init__(
@@ -153,6 +158,7 @@ class TemplateService:
         github_client_factory: GitHubAppClientFactory,
         ltd_client: LtdClient,
         docverse_client: DocverseClient | None,
+        gafaelfawr_client: GafaelfawrClient | None,
     ) -> None:
         self._logger = logger
         self._http_client = http_client
@@ -160,6 +166,7 @@ class TemplateService:
         self._github_client_factory = github_client_factory
         self._ltd_client = ltd_client
         self._docverse_client = docverse_client
+        self._gafaelfawr_client = gafaelfawr_client
 
     async def show_file_template_modal(
         self,
@@ -319,6 +326,7 @@ class TemplateService:
         modal_values: dict[str, str],
         trigger_message_ts: str | None,
         trigger_channel_id: str | None,
+        user_id: str,
     ) -> None:
         """Create a GitHub repository and set up a project from a template.
 
@@ -339,6 +347,9 @@ class TemplateService:
             The timestamp of the Slack message to update with progress.
         trigger_channel_id
             The channel holding the Slack message to update with progress.
+        user_id
+            The Slack ID of the user who submitted the template's modal. A
+            Gafaelfawr GitHub project records it as who requested it.
 
         Raises
         ------
@@ -352,9 +363,16 @@ class TemplateService:
             Raised if the template registers its documentation with Docverse,
             which this environment cannot do. Nothing has been created when
             this is raised.
+        templatebot.storage.gafaelfawrclient.GafaelfawrApiError
+            Raised if Gafaelfawr rejects the repository's GitHub project. The
+            GitHub repository exists when this is raised.
+        templatebot.services.docsregistration.GitHubProjectMismatchError
+            Raised if the Gafaelfawr GitHub project trusts a different
+            repository than the one GitHub created. The GitHub repository
+            and the Gafaelfawr project exist when this is raised.
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse rejects the project. The GitHub repository
-            exists when this is raised.
+            and the Gafaelfawr project exist when this is raised.
         templatebot.storage.authordb.AuthorNotFoundError
             Raised if the author database has no entry for the submitted
             author ID.
@@ -523,7 +541,10 @@ class TemplateService:
                         owner=github_owner,
                         name=github_name,
                         html_url=github_repo_url,
+                        id=github_repo_info["id"],
+                        owner_id=github_repo_info["owner"]["id"],
                     ),
+                    user_id=user_id,
                 )
                 # A platform that only knows the published URL once the
                 # project is registered (Docverse) gets the repository's
@@ -647,7 +668,7 @@ class TemplateService:
             Raised if the template's ``templatebot`` annotation is invalid.
         DocverseNotConfiguredError
             Raised if the template registers with Docverse and this
-            environment has no Docverse client.
+            environment has no Docverse or Gafaelfawr client.
         """
         logger = self._logger.bind(template=template.name, git_ref=git_ref)
         try:
@@ -667,7 +688,10 @@ class TemplateService:
                     logger=self._logger,
                 )
             case DocverseDocsSettings():
-                if self._docverse_client is None:
+                if (
+                    self._docverse_client is None
+                    or self._gafaelfawr_client is None
+                ):
                     raise DocverseNotConfiguredError(
                         template_name=template.name,
                         reason=(
@@ -678,6 +702,7 @@ class TemplateService:
                     )
                 registrar = DocverseDocsRegistrar(
                     docverse_client=self._docverse_client,
+                    gafaelfawr_client=self._gafaelfawr_client,
                     settings=settings,
                     template_name=template.name,
                     logger=self._logger,

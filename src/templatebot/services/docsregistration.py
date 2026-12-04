@@ -17,6 +17,11 @@ from templatebot.storage.docverseclient import (
     DocverseClient,
     DocverseNotDiscoveredError,
 )
+from templatebot.storage.gafaelfawrclient import (
+    GafaelfawrClient,
+    GafaelfawrNotDiscoveredError,
+    GitHubProject,
+)
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.templateannotation import (
     DocverseDocsSettings,
@@ -30,6 +35,7 @@ __all__ = [
     "DocsSite",
     "DocverseDocsRegistrar",
     "DocverseNotConfiguredError",
+    "GitHubProjectMismatchError",
     "LtdDocsRegistrar",
 ]
 
@@ -60,6 +66,41 @@ class DocverseNotConfiguredError(Exception):
         )
 
 
+class GitHubProjectMismatchError(Exception):
+    """Raised when the Gafaelfawr GitHub project provisioned for a new
+    repository trusts a different repository.
+
+    Gafaelfawr binds a GitHub project to the GitHub IDs of its repository
+    and of the repository's owner, so a project still bound to an earlier
+    repository of the same name (one that was deleted and created again)
+    would never accept the new repository's GitHub OIDC tokens. The creation
+    is abandoned rather than registering documentation that could never be
+    uploaded. The GitHub repository and the Gafaelfawr project exist when
+    this is raised.
+
+    Parameters
+    ----------
+    repository
+        The repository GitHub created.
+    project
+        The GitHub project Gafaelfawr provisioned for it.
+    """
+
+    def __init__(
+        self, *, repository: CreatedRepository, project: GitHubProject
+    ) -> None:
+        self.repository = repository
+        self.project = project
+        super().__init__(
+            f"Gafaelfawr GitHub project {project.id} ({project.username}) "
+            f"for {repository.owner}/{repository.name} is bound to "
+            f"repository ID {project.repository_id} and owner ID "
+            f"{project.repository_owner_id}, but GitHub created the "
+            f"repository with ID {repository.id} and owner ID "
+            f"{repository.owner_id}."
+        )
+
+
 @dataclass(frozen=True)
 class DocsProject:
     """The documentation project registered for a new repository."""
@@ -83,6 +124,12 @@ class CreatedRepository:
 
     html_url: str
     """The repository's URL on GitHub."""
+
+    id: int
+    """The repository's GitHub ID."""
+
+    owner_id: int
+    """The GitHub ID of the repository's owner."""
 
 
 @dataclass(frozen=True)
@@ -140,7 +187,11 @@ class DocsRegistrar(ABC):
 
     @abstractmethod
     async def register(
-        self, project: DocsProject, *, repository: CreatedRepository
+        self,
+        project: DocsProject,
+        *,
+        repository: CreatedRepository,
+        user_id: str,
     ) -> DocsSite:
         """Register the project, once its GitHub repository exists.
 
@@ -150,6 +201,8 @@ class DocsRegistrar(ABC):
             The documentation project to register.
         repository
             The project's GitHub repository.
+        user_id
+            The Slack ID of the user who requested the project.
 
         Returns
         -------
@@ -194,7 +247,11 @@ class LtdDocsRegistrar(DocsRegistrar):
         return
 
     async def register(
-        self, project: DocsProject, *, repository: CreatedRepository
+        self,
+        project: DocsProject,
+        *,
+        repository: CreatedRepository,
+        user_id: str,
     ) -> DocsSite:
         ltd_info = await self._ltd_client.register_ltd_product(
             slug=project.slug,
@@ -211,6 +268,11 @@ class LtdDocsRegistrar(DocsRegistrar):
 class DocverseDocsRegistrar(DocsRegistrar):
     """Register a project's documentation with Docverse.
 
+    Before the Docverse project is created, the repository gets a Gafaelfawr
+    GitHub project from the annotation's project template, so that its
+    upload workflow can exchange its GitHub OIDC token for a Gafaelfawr
+    token that Docverse accepts.
+
     Docverse assigns the published URL when it creates the project, so the
     GitHub repository is created without a homepage and project creation
     sets it to the URL `register` returns.
@@ -219,6 +281,8 @@ class DocverseDocsRegistrar(DocsRegistrar):
     ----------
     docverse_client
         The Docverse client.
+    gafaelfawr_client
+        The Gafaelfawr GitHub project client.
     settings
         The template's Docverse settings.
     template_name
@@ -233,11 +297,13 @@ class DocverseDocsRegistrar(DocsRegistrar):
         self,
         *,
         docverse_client: DocverseClient,
+        gafaelfawr_client: GafaelfawrClient,
         settings: DocverseDocsSettings,
         template_name: str,
         logger: BoundLogger,
     ) -> None:
         self._docverse_client = docverse_client
+        self._gafaelfawr_client = gafaelfawr_client
         self._settings = settings
         self._template_name = template_name
         self._logger = logger.bind(**self.log_context)
@@ -252,7 +318,7 @@ class DocverseDocsRegistrar(DocsRegistrar):
 
     async def preflight(self, project: DocsProject) -> None:
         """Check that the project is valid for Docverse and that service
-        discovery can locate the Docverse API.
+        discovery can locate the Docverse and Gafaelfawr APIs.
 
         Raises
         ------
@@ -260,7 +326,8 @@ class DocverseDocsRegistrar(DocsRegistrar):
             Raised if Docverse would reject the project's slug or title, for
             example a title longer than Docverse allows.
         DocverseNotConfiguredError
-            Raised if service discovery has no Docverse API.
+            Raised if service discovery has no Docverse API or no Gafaelfawr
+            ``v1`` API.
         rubin.repertoire.RepertoireError
             Raised if service discovery could not be consulted.
         """
@@ -270,22 +337,37 @@ class DocverseDocsRegistrar(DocsRegistrar):
         ProjectCreate(slug=project.slug, title=project.title)
         try:
             await self._docverse_client.get_api_url()
-        except DocverseNotDiscoveredError as e:
+            await self._gafaelfawr_client.get_api_url()
+        except (DocverseNotDiscoveredError, GafaelfawrNotDiscoveredError) as e:
             raise DocverseNotConfiguredError(
                 template_name=self._template_name, reason=str(e)
             ) from e
 
     async def register(
-        self, project: DocsProject, *, repository: CreatedRepository
+        self,
+        project: DocsProject,
+        *,
+        repository: CreatedRepository,
+        user_id: str,
     ) -> DocsSite:
-        """Create the Docverse project, bound to its GitHub repository.
+        """Provision the repository's Gafaelfawr GitHub project, then create
+        the Docverse project, bound to the repository.
 
         Raises
         ------
+        templatebot.storage.gafaelfawrclient.GafaelfawrApiError
+            Raised if Gafaelfawr rejects the GitHub project. Nothing has been
+            sent to Docverse.
+        GitHubProjectMismatchError
+            Raised if the Gafaelfawr GitHub project trusts a different
+            repository. Nothing has been sent to Docverse.
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse rejects the project, for example because its
             slug already exists in the organization.
         """
+        await self._provision_github_project(
+            project, repository=repository, user_id=user_id
+        )
         request = ProjectCreate(
             slug=project.slug,
             title=project.title,
@@ -316,3 +398,48 @@ class DocverseDocsRegistrar(DocsRegistrar):
             published_url=published_url,
         )
         return DocsSite(published_url=published_url)
+
+    async def _provision_github_project(
+        self,
+        project: DocsProject,
+        *,
+        repository: CreatedRepository,
+        user_id: str,
+    ) -> GitHubProject:
+        """Provision the repository's Gafaelfawr GitHub project and check
+        that it trusts the repository GitHub created.
+
+        Raises
+        ------
+        templatebot.storage.gafaelfawrclient.GafaelfawrApiError
+            Raised if Gafaelfawr rejects the GitHub project.
+        GitHubProjectMismatchError
+            Raised if the GitHub project is bound to a different repository
+            or owner ID than the repository GitHub created.
+        """
+        github_repo = f"{repository.owner}/{repository.name}"
+        requested_by = f"slack:{user_id}"
+        provisioned = await self._gafaelfawr_client.provision_github_project(
+            template=self._settings.github_project_template,
+            repository=github_repo,
+            description=project.title,
+            requested_by=requested_by,
+        )
+        github_project = provisioned.project
+        self._logger.info(
+            "gafaelfawr_github_project_provisioned",
+            github_repo=github_repo,
+            gafaelfawr_template=self._settings.github_project_template,
+            gafaelfawr_project_id=github_project.id,
+            gafaelfawr_username=github_project.username,
+            gafaelfawr_project_created=provisioned.created,
+            requested_by=requested_by,
+        )
+        if (
+            github_project.repository_id != repository.id
+            or github_project.repository_owner_id != repository.owner_id
+        ):
+            raise GitHubProjectMismatchError(
+                repository=repository, project=github_project
+            )
+        return github_project

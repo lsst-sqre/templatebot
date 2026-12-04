@@ -15,6 +15,7 @@ from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import TemplateService
 from templatebot.services.templaterepo import TemplateRepoService
 from templatebot.storage.docverseclient import DocverseClient
+from templatebot.storage.gafaelfawrclient import GafaelfawrClient
 from templatebot.storage.githubappclientfactory import GitHubAppClientFactory
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.storage.repo import RepoManager
@@ -185,6 +186,29 @@ class Factory:
             logger=self._logger,
         )
 
+    def create_gafaelfawr_client(self) -> GafaelfawrClient | None:
+        """Create a new Gafaelfawr GitHub project client.
+
+        Returns
+        -------
+        GafaelfawrClient or None
+            A client authenticated with the Gafaelfawr token that locates
+            Gafaelfawr through service discovery, or `None` if
+            `~templatebot.config.Config.gafaelfawr_token` or
+            ``REPERTOIRE_BASE_URL`` is unset. Like the Docverse client, it
+            is opt-in; the template service rejects Docverse-annotated
+            templates in preflight without it.
+        """
+        discovery_client = self._process_context.discovery_client
+        if config.gafaelfawr_token is None or discovery_client is None:
+            return None
+        return GafaelfawrClient(
+            http_client=self._process_context.http_client,
+            discovery_client=discovery_client,
+            token=config.gafaelfawr_token,
+            logger=self._logger,
+        )
+
     def create_slack_message_service(self) -> SlackMessageService:
         """Create a new Slack message handling service."""
         return SlackMessageService(
@@ -229,4 +253,5 @@ class Factory:
             github_client_factory=self.create_github_client_factory(),
             ltd_client=self.create_ltd_client(),
             docverse_client=self.create_docverse_client(),
+            gafaelfawr_client=self.create_gafaelfawr_client(),
         )

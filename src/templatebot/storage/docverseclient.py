@@ -8,6 +8,8 @@ from pydantic import SecretStr
 from rubin.repertoire import DiscoveryClient
 from structlog.stdlib import BoundLogger
 
+from .safirerror import parse_safir_error
+
 __all__ = ["DocverseApiError", "DocverseClient", "DocverseNotDiscoveredError"]
 
 
@@ -82,29 +84,13 @@ class DocverseApiError(Exception):
             The error, carrying the first error type in the response and
             every error message.
         """
-        error_type: str | None = None
-        detail = response.text[:200]
-        try:
-            errors = response.json()["detail"]
-        except ValueError, KeyError, TypeError:
-            errors = None
-        if isinstance(errors, str):
-            detail = errors
-        elif isinstance(errors, list):
-            entries = [error for error in errors if isinstance(error, dict)]
-            messages = [
-                str(error["msg"]) for error in entries if "msg" in error
-            ]
-            if messages:
-                detail = "; ".join(messages)
-            if entries and entries[0].get("type"):
-                error_type = str(entries[0]["type"])
+        error = parse_safir_error(response)
         return cls(
             method=response.request.method,
             url=str(response.request.url),
             status_code=response.status_code,
-            error_type=error_type,
-            detail=detail,
+            error_type=error.error_type,
+            detail=error.detail,
         )
 
 

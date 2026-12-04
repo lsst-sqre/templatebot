@@ -214,7 +214,7 @@ class Config(BaseSettings):
         description=(
             "Timeout, in seconds, applied to every outbound request made "
             "with the shared HTTP client (Slack, GitHub, LSST the Docs, "
-            "Repertoire, and Docverse). "
+            "Repertoire, Gafaelfawr, and Docverse). "
             "The connection phase of a request uses its own fixed timeout; "
             "see `templatebot.factory.CONNECT_TIMEOUT`."
         ),
@@ -277,11 +277,13 @@ class Config(BaseSettings):
         title="Gafaelfawr token",
         description=(
             "Gafaelfawr token templatebot uses as a bearer token for the "
-            "Docverse API. Docverse registration also needs the "
-            "`REPERTOIRE_BASE_URL` environment variable for service "
-            "discovery. When either is unset, templatebot runs normally "
-            "but rejects templates that register their documentation with "
-            "Docverse before creating anything."
+            "Gafaelfawr GitHub project API and the Docverse API. It needs "
+            "the `admin:github-oidc-provision` scope to provision GitHub "
+            "projects, and access to Docverse. Docverse registration also "
+            "needs the `REPERTOIRE_BASE_URL` environment variable for "
+            "service discovery. When either is unset, templatebot runs "
+            "normally but rejects templates that register their "
+            "documentation with Docverse before creating anything."
         ),
     )
 
