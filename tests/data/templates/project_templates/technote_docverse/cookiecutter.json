@@ -1,0 +1,8 @@
+{
+  "series": ["TESTN"],
+  "serial_number": "000",
+  "title": "Document Title",
+  "description": "A short description of this document",
+  "repo_name": "{{ cookiecutter.series.lower() }}-{{ cookiecutter.serial_number }}",
+  "github_org": ["lsst-sqre-testing"]
+}

@@ -1,0 +1,25 @@
+name: "Docverse-annotated document"
+group: "Testing"
+dialog_title: "Create a document"
+dialog_fields:
+  - key: "name"
+    label: "Repository name"
+    hint: "Name of the Git repository."
+    component: "text"
+  - key: "title"
+    label: "Document title"
+    hint: "The title of the document."
+    component: "text"
+  - key: "github_org"
+    label: "GitHub organization"
+    hint: "The repository will be created in this GitHub organization."
+    component: "select"
+
+# The user chooses the repository name, which is also the Docverse slug, so
+# templatebot never swaps it for another one.
+templatebot:
+  docs:
+    platform: docverse
+    docverse:
+      org: rubin
+      github_project_template: technote

@@ -35,7 +35,10 @@ dependencies = [
     "cachetools",
     "gidgethub",
     "pylatexenc",
+    "pyyaml",
     "uritemplate>=4.2.0",
+    "docverse>=1.0.0b5",
+    "rubin-repertoire>=3.1.0",
 ]
 dynamic = ["version"]
 
@@ -144,6 +147,9 @@ target-version = "py314"
 [tool.ruff.lint.extend-per-file-ignores]
 "noxfile.py" = [
     "D100",  # No docstring for module
+]
+"tests/data/**" = [
+    "INP001",  # cookiecutter hooks in test templates are scripts, not modules
 ]
 
 [tool.ruff.lint.isort]

@@ -20,6 +20,9 @@ from templatebot.storage.authordb import (
     AuthorNotFoundError,
     AuthorServiceError,
 )
+from templatebot.storage.docverseclient import DocverseApiError
+from templatebot.storage.gafaelfawrclient import GafaelfawrApiError
+from templatebot.storage.githubrepo import GitHubRepoNameConflictError
 from templatebot.storage.repo import RepoManager
 from templatebot.storage.slack import (
     SlackApiError,
@@ -35,8 +38,21 @@ from templatebot.storage.slack.blockkit import (
 from templatebot.storage.slack.variablesmodal import (
     TemplateVariablesModalMetadata,
 )
+from templatebot.templateannotation import TemplateAnnotationError
 
-from .template import TemplateService
+from .alerts import request_alert_fields
+from .creationprogress import CreatedResources, ProjectCreationError
+from .docsregistration import (
+    DocverseNotConfiguredError,
+    DocverseOrganizationError,
+    DocverseSlugTakenError,
+)
+from .template import (
+    NoFreeSerialNumberError,
+    SkippedSerialNumber,
+    TemplateRenderError,
+    TemplateService,
+)
 
 AUTHOR_LIST_URL = (
     "https://docs.google.com/spreadsheets/d/"
@@ -52,6 +68,41 @@ AUTHORDB_EDIT_URL = (
 Opening this URL starts a pull request adding an author, which is the only
 way a missing author ID gets fixed.
 """
+
+
+def _service_error_type(error: Exception) -> tuple[str, str] | None:
+    """Find the error type a Gafaelfawr or Docverse error response carried.
+
+    Parameters
+    ----------
+    error
+        The error that ended a creation attempt.
+
+    Returns
+    -------
+    tuple of str, or None
+        The name of the service and its error type, such as
+        ``("Gafaelfawr", "github_project_overlap")``, or `None` if the error
+        is not a Gafaelfawr or Docverse error, or its response carried no
+        error type.
+    """
+    match error:
+        case GafaelfawrApiError(error_type=str() as error_type):
+            return "Gafaelfawr", error_type
+        case DocverseApiError(error_type=str() as error_type):
+            return "Docverse", error_type
+        case _:
+            return None
+
+
+def _code_list(items: list[str]) -> str:
+    """Join items as inline code in a sentence, such as ``a``, ``b`` and
+    ``c``.
+    """
+    quoted = [f"`{item}`" for item in items]
+    if len(quoted) <= 1:
+        return "".join(quoted)
+    return f"{', '.join(quoted[:-1])} and {quoted[-1]}"
 
 
 class SlackViewService:
@@ -89,7 +140,7 @@ class SlackViewService:
         if payload.view["callback_id"] == TEMPLATE_VARIABLES_MODAL_CALLBACK_ID:
             await self._handle_template_render(payload)
 
-    async def _handle_template_render(
+    async def _handle_template_render(  # noqa: C901 PLR0912
         self, payload: SquarebotSlackViewSubmissionValue
     ) -> None:
         """Handle the submission of a template variables modal to create
@@ -125,9 +176,11 @@ class SlackViewService:
             elif private_metadata.type == "project":
                 await self._template_service.create_project_from_template(
                     template=template,
+                    git_ref=private_metadata.git_ref,
                     modal_values=modal_values,
                     trigger_message_ts=private_metadata.trigger_message_ts,
                     trigger_channel_id=private_metadata.trigger_channel_id,
+                    user_id=payload.user.id,
                 )
         except AuthorNotFoundError as e:
             # A typo, or an author who is not in lsst-texmf yet. The
@@ -155,6 +208,121 @@ class SlackViewService:
                 user_id=payload.user.id,
                 user_message=self._format_author_service_error_message(
                     metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except TemplateRenderError as e:
+            # The template itself is broken, which preflight found before
+            # anything was created. The user can't fix it and a retry renders
+            # the same broken template, so the message says so; the operator
+            # gets the full alert with the exception, since someone has to
+            # fix the template.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_template_render_error_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except TemplateAnnotationError as e:
+            # The template's templatebot annotation is invalid, which
+            # preflight found before anything was created. Like a render
+            # failure, it is a template bug: the operator alert carries the
+            # validation error so someone can fix the annotation.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_template_annotation_error_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except DocverseNotConfiguredError as e:
+            # The template is fine, but this environment can't register its
+            # documentation. That is a setup problem for the operators.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_docverse_not_configured_message(
+                    metadata=private_metadata, modal_values=modal_values
+                ),
+            )
+            raise
+        except DocverseOrganizationError as e:
+            # The annotated Docverse organization doesn't exist, templatebot
+            # can't reach it, or templatebot isn't an admin of it. Preflight
+            # found it before anything was created, and only an operator can
+            # fix it: the alert carries the error, which names the
+            # organization and, for a missing role, the admin role.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_docverse_org_error_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
+                ),
+            )
+            raise
+        except DocverseSlugTakenError as e:
+            # The document name the user chose is taken in Docverse, which
+            # preflight found before anything was created. Nothing is broken,
+            # so like an unknown author ID this is a warning and a message
+            # for the user, not an incident. (Auto-numbered templates never
+            # get here: they move on to the next number instead.)
+            await self._report_docverse_slug_taken(
+                error=e,
+                metadata=private_metadata,
+                modal_values=modal_values,
+                user_id=payload.user.id,
+            )
+        except GitHubRepoNameConflictError as e:
+            # The repository name the user chose already exists on GitHub,
+            # which refused to create it, so nothing was created. Like a
+            # taken Docverse slug, the fix is the user's: a warning and a
+            # message for them, not an incident. (Auto-numbered templates
+            # never get here: they move on to the next number instead.)
+            await self._report_github_repo_name_taken(
+                error=e,
+                metadata=private_metadata,
+                modal_values=modal_values,
+                user_id=payload.user.id,
+            )
+        except NoFreeSerialNumberError as e:
+            # Every serial number tried was taken, on GitHub or in Docverse,
+            # so nothing was created. Losing the request this way is no
+            # ordinary race, so the operators get the full alert with the
+            # numbers tried and why each was skipped.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_no_free_serial_number_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
+                ),
+            )
+            raise
+        except ProjectCreationError as e:
+            # A step failed after the GitHub repository was created, and
+            # nothing is rolled back. The user must not hear that nothing
+            # was created: both they and the operators hear which step
+            # failed and what already exists, so an operator can finish or
+            # clean up the project by hand.
+            await self._report_abandoned_creation(
+                error=e,
+                metadata=private_metadata,
+                user_id=payload.user.id,
+                user_message=self._format_partial_creation_message(
+                    error=e,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
                 ),
             )
             raise
@@ -342,7 +510,9 @@ class SlackViewService:
         error
             The exception that ended the creation attempt. It is reported by
             type rather than by message, since its text is not written for
-            the user.
+            the user. For a `ProjectCreationError` the marker log and the
+            operator alert report the failed step's own error, along with
+            the step and what had been created.
         metadata
             The modal's private metadata, carrying the template name and the
             Slack message that triggered it.
@@ -364,8 +534,7 @@ class SlackViewService:
             channel=metadata.trigger_channel_id,
             message_ts=metadata.trigger_message_ts,
             user=user_id,
-            error=str(error),
-            error_type=type(error).__name__,
+            **self._error_log_context(error),
         )
         if self._slack_alert_client is not None:
             # Safir's webhook client logs and swallows its own failures, so
@@ -380,6 +549,36 @@ class SlackViewService:
             error=error, metadata=metadata
         )
         await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _error_log_context(self, error: Exception) -> dict[str, str | int]:
+        """Describe the error that abandoned a creation for its marker log.
+
+        Parameters
+        ----------
+        error
+            The exception that ended the creation attempt.
+
+        Returns
+        -------
+        dict
+            The error's message and type. For a `ProjectCreationError`
+            these are of the failed step's own error, joined by the failed
+            step and every created resource. A Gafaelfawr or Docverse error
+            adds the service's error type.
+        """
+        context: dict[str, str | int] = {}
+        cause = error
+        if isinstance(error, ProjectCreationError):
+            cause = error.cause
+            context["failed_step"] = error.step.value
+            context.update(error.created.log_context)
+        context["error"] = str(cause)
+        context["error_type"] = type(cause).__name__
+        service_error = _service_error_type(cause)
+        if service_error is not None:
+            service, error_type = service_error
+            context[f"{service.lower()}_error_type"] = error_type
+        return context
 
     def _format_author_service_error_message(
         self,
@@ -409,6 +608,421 @@ class SlackViewService:
             self._submitted_values_block(modal_values),
         ]
 
+    def _format_template_render_error_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a template that failed to render.
+
+        The fault is in the template, not in what the user submitted, so
+        the message says that retrying won't help. It only claims operators
+        were notified when an alert webhook is configured; otherwise it asks
+        the user to report the problem. The submitted values are handed back
+        for a retry once the template is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = f"The `{metadata.template_name}` template failed to render."
+        detail = (
+            f"{text}\n\nNo {noun} was created. The problem is in the "
+            "template itself, not in the values you entered, so trying "
+            "again won't help until the template is fixed. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once the template is fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _format_template_annotation_error_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a template whose ``templatebot``
+        annotation is invalid.
+
+        Like a render failure, this is a fault in the template that the user
+        cannot fix, so the message says that retrying won't help and hands
+        the submitted values back for a retry once the template is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = f"The `{metadata.template_name}` template is misconfigured."
+        detail = (
+            f"{text}\n\nIts `templatebot` settings in `templatekit.yaml` "
+            "are invalid, so I can't tell where to publish its "
+            f"documentation. No {noun} was created. The problem is in the "
+            "template itself, not in the values you entered, so trying "
+            "again won't help until the template is fixed. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once the template is fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _format_docverse_not_configured_message(
+        self,
+        *,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a Docverse-annotated template in an
+        environment that cannot register projects with Docverse.
+
+        Neither the user nor the template is at fault: templatebot's own
+        setup is missing, which only operators can fix.
+        """
+        return self._format_setup_problem_message(
+            text=(
+                f"The `{metadata.template_name}` template publishes its "
+                "documentation with Docverse, but Docverse registration "
+                "isn't configured for templatebot here."
+            ),
+            metadata=metadata,
+            modal_values=modal_values,
+        )
+
+    def _format_docverse_org_error_message(
+        self,
+        *,
+        error: DocverseOrganizationError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a Docverse organization that
+        templatebot cannot create projects in.
+
+        Whether the organization is missing, unreachable, or templatebot
+        lacks the admin role, the user hears the same thing: it is a setup
+        problem that only operators can fix. The operator alert carries the
+        details.
+        """
+        return self._format_setup_problem_message(
+            text=(
+                f"The `{metadata.template_name}` template publishes its "
+                f"documentation in the `{error.org}` organization on "
+                "Docverse, but templatebot can't create projects there."
+            ),
+            metadata=metadata,
+            modal_values=modal_values,
+        )
+
+    def _format_setup_problem_message(
+        self,
+        *,
+        text: str,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a failure in templatebot's own
+        setup, found before anything was created.
+
+        Parameters
+        ----------
+        text
+            What went wrong, in plain terms. It is the message's text and
+            the start of its detail.
+        metadata
+            The modal's private metadata.
+        modal_values
+            The values the user submitted, handed back for a retry once the
+            setup is fixed.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        detail = (
+            f"{text}\n\nNo {noun} was created. This is a setup problem for "
+            "the templatebot operators, not something you can fix. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once it's fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _format_partial_creation_message(
+        self,
+        *,
+        error: ProjectCreationError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a creation that failed after its
+        GitHub repository was created.
+
+        Unlike every other failure message, this one cannot say that nothing
+        was created. It names the failed step in plain terms and lists what
+        already exists, which is not removed. Since a new attempt would
+        start a second project alongside the first, the user is asked to
+        wait for the operators rather than try again, and the submitted
+        values are handed back in case they are asked to.
+        """
+        text = (
+            "I couldn't finish creating your project from the "
+            f"`{metadata.template_name}` template."
+        )
+        resources = "\n".join(
+            f"• *{heading}:* {description}"
+            for heading, description in self._describe_created_resources(
+                error.created
+            )
+        )
+        detail = (
+            f"{text}\n\nSomething went wrong while {error.step.description}. "
+            "By then, part of your project had already been created, and it "
+            f"hasn't been removed:\n\n{resources}\n\n"
+            f"{self._operator_follow_up()} It's best not to try again until "
+            "it's been sorted out."
+            "\n\nHere are the values you submitted, in case you're asked to "
+            "try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _describe_created_resources(
+        self, created: CreatedResources
+    ) -> list[tuple[str, str]]:
+        """Describe each resource a failed creation left behind.
+
+        Both the user's message and the operator alert list the resources
+        this way, so the two always agree on what exists.
+
+        Parameters
+        ----------
+        created
+            What the creation had created when it failed.
+
+        Returns
+        -------
+        list of tuple of str
+            A heading and a description for each resource, starting with the
+            GitHub repository.
+        """
+        resources = [("Repository", created.github_repo_url)]
+        if created.gafaelfawr_project_id is not None:
+            gafaelfawr_project = (
+                f"ID `{created.gafaelfawr_project_id}`, bot user "
+                f"`{created.gafaelfawr_username}`"
+            )
+            resources.append(("Gafaelfawr GitHub project", gafaelfawr_project))
+        if created.docverse_slug is not None:
+            docverse_project = (
+                f"`{created.docverse_slug}` in the `{created.docverse_org}` "
+                "organization"
+            )
+            if created.docverse_published_url is not None:
+                docverse_project += (
+                    f", published at {created.docverse_published_url}"
+                )
+            resources.append(("Docverse project", docverse_project))
+        if created.ltd_product_slug is not None:
+            resources.append(
+                ("LSST the Docs product", f"`{created.ltd_product_slug}`")
+            )
+        return resources
+
+    async def _report_docverse_slug_taken(
+        self,
+        *,
+        error: DocverseSlugTakenError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+        user_id: str,
+    ) -> None:
+        """Tell the user their document's name is already in use in
+        Docverse.
+
+        Nothing is broken, so this is logged as a warning, without an
+        operator alert.
+
+        Parameters
+        ----------
+        error
+            The preflight failure, carrying the organization and slug.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        modal_values
+            The values the user submitted, echoed back so they can be pasted
+            into a retry.
+        user_id
+            The Slack ID of the user whose submission was stopped.
+        """
+        self._logger.warning(
+            "docverse_slug_taken",
+            template=metadata.template_name,
+            template_type=metadata.type,
+            channel=metadata.trigger_channel_id,
+            message_ts=metadata.trigger_message_ts,
+            user=user_id,
+            docverse_org=error.org,
+            docverse_slug=error.slug,
+            docverse_project_deleted=error.deleted,
+        )
+        text, blocks = self._format_docverse_slug_taken_message(
+            error=error, metadata=metadata, modal_values=modal_values
+        )
+        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _format_docverse_slug_taken_message(
+        self,
+        *,
+        error: DocverseSlugTakenError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a document name the user chose that
+        is already in use in Docverse.
+
+        A soft-deleted project still holds its name, which would puzzle a
+        user who can't find it, so the message explains that case.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The document name `{error.slug}` is already in use in Docverse."
+        )
+        if error.deleted:
+            holder = (
+                f"A project named `{error.slug}` in the `{error.org}` "
+                "organization was deleted, but Docverse never reuses a "
+                "project's name."
+            )
+        else:
+            holder = (
+                f"There is already a project named `{error.slug}` in the "
+                f"`{error.org}` organization."
+            )
+        detail = (
+            f"{text}\n\n{holder} No {noun} was created. Try again with a "
+            "different name.\n\nHere are the values you submitted, so you "
+            "can paste them back in when you try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    async def _report_github_repo_name_taken(
+        self,
+        *,
+        error: GitHubRepoNameConflictError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+        user_id: str,
+    ) -> None:
+        """Tell the user the repository name they chose already exists on
+        GitHub.
+
+        Nothing is broken, so this is logged as a warning, without an
+        operator alert.
+
+        Parameters
+        ----------
+        error
+            GitHub's refusal, carrying the owner and the name.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        modal_values
+            The values the user submitted, echoed back so they can be pasted
+            into a retry.
+        user_id
+            The Slack ID of the user whose submission was stopped.
+        """
+        self._logger.warning(
+            "github_repo_name_taken",
+            template=metadata.template_name,
+            template_type=metadata.type,
+            channel=metadata.trigger_channel_id,
+            message_ts=metadata.trigger_message_ts,
+            user=user_id,
+            github_repo=f"{error.owner}/{error.name}",
+        )
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The repository name `{error.name}` already exists in the "
+            f"`{error.owner}` GitHub organization."
+        )
+        detail = (
+            f"{text}\n\nNo {noun} was created. Try again with a different "
+            "name.\n\nHere are the values you submitted, so you can paste "
+            "them back in when you try again:"
+        )
+        blocks: list[SlackBlock] = [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
+
+    def _format_no_free_serial_number_message(
+        self,
+        *,
+        error: NoFreeSerialNumberError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for an auto-numbered document whose
+        every serial number tried was taken.
+
+        The message names the repositories that were tried and where each
+        name was already taken, on GitHub or in Docverse, so the user can see
+        the numbers were taken rather than lost, and hands the submitted
+        values back for a retry.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = "I couldn't find a free document number for your new document."
+        taken = "\n".join(
+            f"• `{skip.repository_name}`: {self._describe_skip_holder(skip)}"
+            for skip in error.skipped
+        )
+        detail = (
+            f"{text}\n\nI tried {_code_list(list(error.repository_names))}, "
+            f"but each name was already taken:\n\n{taken}\n\n"
+            f"No {noun} was created. {self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in when you try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            self._submitted_values_block(modal_values),
+        ]
+
+    def _describe_skip_holder(self, skip: SkippedSerialNumber) -> str:
+        """Say, in plain terms for the user, what already has the name of a
+        skipped serial number.
+        """
+        error = skip.error
+        if isinstance(error, GitHubRepoNameConflictError):
+            return (
+                f"a repository in the `{error.owner}` GitHub organization "
+                "already has this name"
+            )
+        holder = "a deleted project" if error.deleted else "a project"
+        return (
+            f"{holder} in the `{error.org}` organization on Docverse already "
+            "has this name"
+        )
+
+    def _operator_follow_up(self) -> str:
+        """Tell the user who will fix a problem only an operator can fix.
+
+        It only claims operators were notified when an alert webhook is
+        configured; otherwise it asks the user to report the problem.
+        """
+        if self._slack_alert_client is not None:
+            return "The templatebot operators have been notified."
+        return "Please report it in #dm-square so it can be fixed."
+
     def _format_operator_alert(
         self,
         *,
@@ -422,19 +1036,63 @@ class SlackViewService:
         which template, in which channel, for which user. The exception is
         reported by type and message, matching the marker log; the traceback
         stays in the application logs, where it cannot leak into a Slack
-        channel.
+        channel. A Gafaelfawr or Docverse error also gets the service's
+        error type as a field of its own.
+
+        For a `ProjectCreationError` the alert also names the failed step
+        and gives a field to each resource that already exists, so an
+        operator can finish or clean up the project by hand; the exception
+        is the failed step's own error.
         """
         noun = "file" if metadata.type == "file" else "project"
+        message = (
+            f"Abandoned {noun} creation from the "
+            f"`{metadata.template_name}` template."
+        )
+        fields = self._alert_fields(metadata=metadata, user_id=user_id)
+        cause = error
+        if isinstance(error, ProjectCreationError):
+            cause = error.cause
+            message += (
+                f" It failed while {error.step.description}, after the "
+                "resources below were created. They were not removed."
+            )
+            fields.append(
+                SlackTextField(
+                    heading="Failed step", text=error.step.description
+                )
+            )
+            fields.extend(
+                SlackTextField(heading=heading, text=text)
+                for heading, text in self._describe_created_resources(
+                    error.created
+                )
+            )
+        if isinstance(cause, NoFreeSerialNumberError):
+            fields.append(
+                SlackTextField(
+                    heading="Serial numbers tried",
+                    text="\n".join(
+                        f"{skip.formatted_number}: {skip.summary}"
+                        for skip in cause.skipped
+                    ),
+                )
+            )
+        service_error = _service_error_type(cause)
+        if service_error is not None:
+            service, error_type = service_error
+            fields.append(
+                SlackTextField(
+                    heading=f"{service} error type", text=error_type
+                )
+            )
         return SlackMessage(
-            message=(
-                f"Abandoned {noun} creation from the "
-                f"`{metadata.template_name}` template."
-            ),
-            fields=self._alert_fields(metadata=metadata, user_id=user_id),
+            message=message,
+            fields=fields,
             blocks=[
                 SlackCodeBlock(
                     heading="Exception",
-                    code=f"{type(error).__name__}: {error!s}",
+                    code=f"{type(cause).__name__}: {cause!s}",
                 )
             ],
         )
@@ -445,21 +1103,15 @@ class SlackViewService:
         metadata: TemplateVariablesModalMetadata,
         user_id: str,
     ) -> list[SlackBaseField]:
-        """Name the request an operator alert is about.
-
-        Every operator alert from this seam identifies the submission the
-        same way, whatever went wrong with it, so the status channel stays
-        skimmable.
+        """Name the request an operator alert is about, as every operator
+        alert about a submission does.
         """
-        return [
-            SlackTextField(heading="Template", text=metadata.template_name),
-            SlackTextField(heading="Type", text=metadata.type),
-            SlackTextField(
-                heading="Channel",
-                text=metadata.trigger_channel_id or "unknown",
-            ),
-            SlackTextField(heading="User", text=user_id),
-        ]
+        return request_alert_fields(
+            template_name=metadata.template_name,
+            template_type=metadata.type,
+            channel_id=metadata.trigger_channel_id,
+            user_id=user_id,
+        )
 
     async def _report_to_user(
         self,
