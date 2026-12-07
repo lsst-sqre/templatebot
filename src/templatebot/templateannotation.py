@@ -18,7 +18,9 @@ registered with, either Docverse:
          github_project_template: technote
          tracking_mode: git_ref  # optional
 
-or LSST the Docs (LTD Keeper):
+where ``org`` is a Docverse organization slug and ``tracking_mode`` is one
+of the Docverse tracking modes that work without tracking parameters, or LSST
+the Docs (LTD Keeper):
 
 .. code-block:: yaml
 
@@ -35,12 +37,19 @@ annotation.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
 from docverse.models import TrackingMode
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from templatekit.repo import BaseTemplate
 
 __all__ = [
@@ -95,11 +104,44 @@ class LtdDocsSettings(_AnnotationModel):
     """
 
 
+_ORG_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*[a-z0-9]")
+"""Docverse's rule for an organization slug, apart from its maximum length."""
+
+_ORG_SLUG_MAX_LENGTH = 64
+"""The longest organization slug Docverse accepts."""
+
+_PARAMETERLESS_TRACKING_MODES = frozenset(
+    {
+        TrackingMode.git_ref,
+        TrackingMode.lsst_doc,
+        TrackingMode.eups_major_release,
+        TrackingMode.eups_weekly_release,
+        TrackingMode.eups_daily_release,
+        TrackingMode.eups_release,
+        TrackingMode.semver_release,
+    }
+)
+"""The Docverse tracking modes that work without tracking parameters.
+
+Templatebot sends a tracking mode without tracking parameters, so only these
+modes can be annotated. Docverse tracks ``main`` for ``git_ref`` when no
+parameters are given. It is an allow list, so that a tracking mode a later
+Docverse release adds is rejected until it is known to work without
+parameters.
+"""
+
+
 class DocverseDocsSettings(_AnnotationModel):
     """Registration with Docverse."""
 
-    org: str = Field(min_length=1)
-    """The slug of the Docverse organization the project belongs to."""
+    org: str
+    """The slug of the Docverse organization the project belongs to.
+
+    It must be a Docverse organization slug: 2 to 64 lowercase letters,
+    digits and hyphens, starting and ending with a letter or digit. The
+    client puts it in Docverse URL paths as is, so this rule keeps it from
+    pointing requests at another path.
+    """
 
     github_project_template: str = Field(min_length=1)
     """The Gafaelfawr GitHub project template the repository is provisioned
@@ -107,11 +149,48 @@ class DocverseDocsSettings(_AnnotationModel):
     """
 
     tracking_mode: TrackingMode | None = None
-    """The tracking mode of the project's default edition, one of Docverse's
-    tracking modes such as ``git_ref`` or ``lsst_doc``.
+    """The tracking mode of the project's default edition, one of the
+    Docverse tracking modes that work without tracking parameters:
+    ``git_ref`` (tracking ``main``), ``lsst_doc``, ``eups_major_release``,
+    ``eups_weekly_release``, ``eups_daily_release``, ``eups_release`` or
+    ``semver_release``.
 
-    When omitted, the organization's default edition configuration applies.
+    Templatebot sends no tracking parameters, so ``semver_major``,
+    ``semver_minor`` and ``alternate_git_ref`` are rejected. When omitted,
+    the organization's default edition configuration applies.
     """
+
+    @field_validator("org")
+    @classmethod
+    def _validate_org(cls, v: str) -> str:
+        if (
+            len(v) > _ORG_SLUG_MAX_LENGTH
+            or _ORG_SLUG_PATTERN.fullmatch(v) is None
+        ):
+            raise ValueError(
+                f"{v!r} is not a Docverse organization slug, which must be"
+                f" 2 to {_ORG_SLUG_MAX_LENGTH} lowercase letters, digits"
+                " and hyphens, starting and ending with a letter or digit"
+            )
+        return v
+
+    @field_validator("tracking_mode")
+    @classmethod
+    def _validate_tracking_mode(
+        cls, v: TrackingMode | None
+    ) -> TrackingMode | None:
+        if v is not None and v not in _PARAMETERLESS_TRACKING_MODES:
+            accepted = ", ".join(
+                m.value
+                for m in TrackingMode
+                if m in _PARAMETERLESS_TRACKING_MODES
+            )
+            raise ValueError(
+                f"the tracking mode {v.value} needs tracking parameters,"
+                " which templatebot does not send; use one of the modes that"
+                f" work without them: {accepted}"
+            )
+        return v
 
 
 class LtdDocsAnnotation(_AnnotationModel):

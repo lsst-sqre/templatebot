@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -276,3 +277,142 @@ def test_invalid_annotation_raises(tmp_path: Path, annotation: str) -> None:
     assert exc_info.value.template_name == "technote_rst"
     assert "technote_rst" in str(exc_info.value)
     assert "templatebot" in str(exc_info.value)
+
+
+def docverse_annotation(
+    *, org: str = "rubin", tracking_mode: str | None = None
+) -> str:
+    """Build a ``platform: docverse`` annotation with the given organization
+    and, optionally, tracking mode.
+
+    The organization is written as a JSON string, which YAML reads verbatim,
+    so values with slashes, query strings or newlines reach the model as
+    given.
+    """
+    annotation = (
+        "templatebot:\n"
+        "  docs:\n"
+        "    platform: docverse\n"
+        "    docverse:\n"
+        f"      org: {json.dumps(org)}\n"
+        "      github_project_template: technote\n"
+    )
+    if tracking_mode is not None:
+        annotation += f"      tracking_mode: {tracking_mode}\n"
+    return annotation
+
+
+@pytest.mark.parametrize(
+    "org",
+    [
+        pytest.param("rubin/projects", id="slash"),
+        pytest.param("rubin/projects?x=", id="query-string"),
+        pytest.param("rubin/", id="trailing-slash"),
+        pytest.param("Rubin", id="upper-case"),
+        pytest.param("-rubin", id="leading-hyphen"),
+        pytest.param("rubin-", id="trailing-hyphen"),
+        pytest.param("r", id="one-character"),
+        pytest.param("r" * 65, id="65-characters"),
+        pytest.param("rubin\n", id="trailing-newline"),
+    ],
+)
+def test_docverse_org_must_be_an_organization_slug(
+    tmp_path: Path, org: str
+) -> None:
+    """``docverse.org`` goes into Docverse URL paths unescaped, so a value
+    that isn't a Docverse organization slug is rejected before anything is
+    created, with a detail naming the key and the slug rule.
+    """
+    template = make_template(
+        tmp_path, name="some_document", annotation=docverse_annotation(org=org)
+    )
+
+    with pytest.raises(TemplateAnnotationError) as exc_info:
+        load_docs_settings(template)
+
+    message = str(exc_info.value)
+    assert "docverse.org\n" in message
+    assert "Docverse organization slug" in message
+    assert "2 to 64" in message
+
+
+@pytest.mark.parametrize(
+    "org",
+    [
+        pytest.param("rubin", id="word"),
+        pytest.param("rubin-observatory", id="hyphenated"),
+        pytest.param("r2", id="two-characters"),
+        pytest.param("r" * 64, id="64-characters"),
+    ],
+)
+def test_docverse_org_accepts_organization_slugs(
+    tmp_path: Path, org: str
+) -> None:
+    """A Docverse organization slug is accepted as ``docverse.org``."""
+    template = make_template(
+        tmp_path, name="some_document", annotation=docverse_annotation(org=org)
+    )
+
+    settings = load_docs_settings(template)
+
+    assert isinstance(settings, DocverseDocsSettings)
+    assert settings.org == org
+
+
+@pytest.mark.parametrize(
+    "tracking_mode",
+    [
+        TrackingMode.git_ref,
+        TrackingMode.lsst_doc,
+        TrackingMode.eups_major_release,
+        TrackingMode.eups_weekly_release,
+        TrackingMode.eups_daily_release,
+        TrackingMode.eups_release,
+        TrackingMode.semver_release,
+    ],
+)
+def test_docverse_parameterless_tracking_modes_are_accepted(
+    tmp_path: Path, tracking_mode: TrackingMode
+) -> None:
+    """Every tracking mode that works without tracking parameters can be
+    annotated.
+    """
+    template = make_template(
+        tmp_path,
+        name="some_document",
+        annotation=docverse_annotation(tracking_mode=tracking_mode.value),
+    )
+
+    settings = load_docs_settings(template)
+
+    assert isinstance(settings, DocverseDocsSettings)
+    assert settings.tracking_mode == tracking_mode
+
+
+@pytest.mark.parametrize(
+    "tracking_mode",
+    [
+        TrackingMode.semver_major,
+        TrackingMode.semver_minor,
+        TrackingMode.alternate_git_ref,
+    ],
+)
+def test_docverse_tracking_modes_needing_parameters_are_rejected(
+    tmp_path: Path, tracking_mode: TrackingMode
+) -> None:
+    """Templatebot sends no tracking parameters, and the annotation can't
+    give any, so a tracking mode that needs them is rejected before anything
+    is created, with a detail naming the key and the mode.
+    """
+    template = make_template(
+        tmp_path,
+        name="some_document",
+        annotation=docverse_annotation(tracking_mode=tracking_mode.value),
+    )
+
+    with pytest.raises(TemplateAnnotationError) as exc_info:
+        load_docs_settings(template)
+
+    message = str(exc_info.value)
+    assert "docverse.tracking_mode\n" in message
+    assert f"{tracking_mode.value} needs tracking parameters" in message
