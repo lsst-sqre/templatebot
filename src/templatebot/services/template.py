@@ -1243,6 +1243,7 @@ class TemplateService:
         ------
         ValueError
             Raised if a ``latex_lsstdoc`` serial number is not a number.
+            Nothing has been created when this is raised.
         """
         if _is_auto_numbered(template):
             # Technotes have automatically assigned repository/serial

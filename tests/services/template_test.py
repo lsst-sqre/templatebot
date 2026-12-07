@@ -857,6 +857,20 @@ async def create_project(
         )
 
 
+def copy_template(tmp_path: Path, name: str) -> ProjectTemplate:
+    """Copy the ``technote_rst`` test data to a template with another name.
+
+    The ``technote_rst`` test data has no annotation and every variable the
+    document templates read, so it stands in for the templates whose
+    handling depends on their name.
+    """
+    template_dir = tmp_path / name
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "technote_rst", template_dir
+    )
+    return ProjectTemplate(str(template_dir))
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
 async def test_failed_opening_status_update_does_not_abort_creation(
@@ -1481,6 +1495,35 @@ async def test_serial_assignment_skips_excluded_numbers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("series", "existing"),
+    [
+        pytest.param("T.N", ["tan-001", "t.n-002"], id="dot"),
+        pytest.param("T+N", ["ttn-001", "t+n-002"], id="plus"),
+        pytest.param("T(N", ["t(n-002"], id="paren"),
+    ],
+)
+async def test_serial_assignment_matches_the_series_literally(
+    series: str,
+    existing: list[str],
+    github_client: FakeGitHubClient,
+) -> None:
+    """A series with regular expression metacharacters only matches the
+    repositories literally named for it, so a repository of another series
+    that a pattern would match does not use up a number.
+    """
+    github_client.repos = existing
+    template_values = {"github_org": "lsst-sqre-testing", "series": series}
+
+    async with httpx.AsyncClient() as http_client:
+        service = make_service(http_client, github_client=github_client)
+        number = await service._assign_technote_repo_serial(template_values)
+
+    assert number == 1
+    assert template_values["serial_number"] == "001"
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_latex_template_gets_the_texmf_submodule_after_first_push(
     tmp_path: Path,
@@ -1493,11 +1536,7 @@ async def test_latex_template_gets_the_texmf_submodule_after_first_push(
     commit, then the lsst-texmf submodule as a second commit and push.
     """
     # technote_latex is a LaTeX template that registers with LSST the Docs.
-    # The technote_rst test data has every variable the technote path reads.
-    template_dir = tmp_path / "technote_latex"
-    shutil.copytree(
-        TEMPLATES_DIR / "project_templates" / "technote_rst", template_dir
-    )
+    template = copy_template(tmp_path, "technote_latex")
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
@@ -1513,7 +1552,7 @@ async def test_latex_template_gets_the_texmf_submodule_after_first_push(
     )
 
     await create_project(
-        template=ProjectTemplate(str(template_dir)),
+        template=template,
         github_client=github_client,
         modal_values={
             "title": "A LaTeX technote",
@@ -1718,19 +1757,14 @@ async def test_unannotated_document_registers_with_ltd_as_before(
     gets the lsst.io homepage, the product gets the legacy main mode, and
     the reply links the web page.
     """
-    # The technote_rst test data has no annotation and every variable the
-    # three document paths read; copy it under each template's name.
-    template_dir = tmp_path / case.template_name
-    shutil.copytree(
-        TEMPLATES_DIR / "project_templates" / "technote_rst", template_dir
-    )
+    template = copy_template(tmp_path, case.template_name)
     slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     ltd_route = mock_ltd_keeper(respx_mock, slug=case.slug)
 
     await create_project(
-        template=ProjectTemplate(str(template_dir)),
+        template=template,
         github_client=github_client,
         modal_values=case.modal_values,
     )
