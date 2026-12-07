@@ -46,15 +46,18 @@ from templatebot.templateannotation import TemplateAnnotationError
 from .alerts import request_alert_fields
 from .creationprogress import CreatedResources, ProjectCreationError
 from .docsregistration import (
+    DocsProjectField,
     DocverseNotConfiguredError,
     DocverseOrganizationError,
     DocverseSlugTakenError,
+    UnusableDocsProjectError,
 )
 from .template import (
     NoFreeSerialNumberError,
     SkippedSerialNumber,
     TemplateRenderError,
     TemplateService,
+    is_auto_numbered,
 )
 
 AUTHOR_LIST_URL = (
@@ -79,6 +82,14 @@ Besides its limit on each block, Slack refuses a message whose blocks add up
 to too much text (``msg_blocks_too_long``). It doesn't document that limit,
 which has been seen at around 13,200 characters, so the dump is kept well
 under it, with room for the rest of the message.
+"""
+
+QUOTED_VALUE_MAX_LENGTH = 100
+"""The most characters of a submitted value a failure message quotes.
+
+A value the message names, such as a repository name that is too long, is
+shortened past this, so the message stays within Slack's limits. The values
+block still hands the whole value back.
 """
 
 type UserMessageFormatter = Callable[[], tuple[str, list[SlackBlock]]]
@@ -145,6 +156,15 @@ def _split_lines(text: str, max_length: int) -> list[str]:
             else:
                 pieces.append(segment)
     return pieces
+
+
+def _shorten(value: str) -> str:
+    """Shorten a submitted value to quote in a message, marking the cut with
+    an ellipsis.
+    """
+    if len(value) <= QUOTED_VALUE_MAX_LENGTH:
+        return value
+    return value[: QUOTED_VALUE_MAX_LENGTH - 1] + "…"
 
 
 def _code_list(items: list[str]) -> str:
@@ -337,6 +357,36 @@ class SlackViewService:
             # for the user, not an incident. (Auto-numbered templates never
             # get here: they move on to the next number instead.)
             await self._report_docverse_slug_taken(
+                error=e,
+                metadata=private_metadata,
+                modal_values=modal_values,
+                user_id=payload.user.id,
+            )
+        except UnusableDocsProjectError as e:
+            if DocsProjectField.repository_name in e.fields and (
+                is_auto_numbered(template)
+            ):
+                # Templatebot assigned the repository name, so the user
+                # can't choose another one: the template is at fault, and
+                # someone has to fix it. Preflight found it before anything
+                # was created.
+                await self._report_abandoned_creation(
+                    error=e,
+                    metadata=private_metadata,
+                    user_id=payload.user.id,
+                    user_message=partial(
+                        self._format_assigned_name_unusable_message,
+                        error=e,
+                        metadata=private_metadata,
+                        modal_values=modal_values,
+                    ),
+                )
+                raise
+            # The user chose the values that can't be used (the title is
+            # always theirs), which preflight found before anything was
+            # created. Like a taken name, this is a warning and a message for
+            # the user, not an incident.
+            await self._report_unusable_docs_project(
                 error=e,
                 metadata=private_metadata,
                 modal_values=modal_values,
@@ -1013,6 +1063,130 @@ class SlackViewService:
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
             *self._submitted_values_blocks(modal_values),
         ]
+
+    async def _report_unusable_docs_project(
+        self,
+        *,
+        error: UnusableDocsProjectError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+        user_id: str,
+    ) -> None:
+        """Tell the user the repository name or title they chose can't be
+        used for the project's documentation, and why.
+
+        Nothing is broken, so this is logged as a warning, without an
+        operator alert.
+
+        Parameters
+        ----------
+        error
+            The preflight failure, carrying the project and every rule its
+            repository name or title breaks.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        modal_values
+            The values the user submitted, echoed back so they can be pasted
+            into a retry.
+        user_id
+            The Slack ID of the user whose submission was stopped.
+        """
+        self._logger.warning(
+            "docs_project_unusable",
+            template=metadata.template_name,
+            template_type=metadata.type,
+            channel=metadata.trigger_channel_id,
+            message_ts=metadata.trigger_message_ts,
+            user=user_id,
+            github_repo=f"{error.github_owner}/{error.project.slug}",
+            unusable_fields=sorted(field.value for field in error.fields),
+            error=str(error),
+        )
+        await self._report_to_user(
+            message=partial(
+                self._format_unusable_docs_project_message,
+                error=error,
+                metadata=metadata,
+                modal_values=modal_values,
+            ),
+            metadata=metadata,
+        )
+
+    def _format_unusable_docs_project_message(
+        self,
+        *,
+        error: UnusableDocsProjectError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a repository name or title the user
+        chose that can't be used for the project's documentation.
+
+        The message names what can't be used and gives each rule it breaks,
+        so the user's next choice can keep to all of them.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        name = f"the repository name `{_shorten(error.project.slug)}`"
+        if DocsProjectField.title not in error.fields:
+            subject, retry = name, "name"
+        elif DocsProjectField.repository_name not in error.fields:
+            subject, retry = "the title you entered", "title"
+        else:
+            subject = f"{name} and the title you entered"
+            retry = "name and title"
+        text = f"{subject[0].upper()}{subject[1:]} can't be used."
+        detail = (
+            f"{text}\n\n{self._list_docs_project_problems(error)}\n\n"
+            f"No {noun} was created. Try again with a different {retry}."
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in when you try again:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            *self._submitted_values_blocks(modal_values),
+        ]
+
+    def _format_assigned_name_unusable_message(
+        self,
+        *,
+        error: UnusableDocsProjectError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a repository name an auto-numbered
+        template assigned that can't be used for the project's
+        documentation.
+
+        The user didn't choose the name and can't change it, so the message
+        says the template has to be fixed first, and hands the submitted
+        values back for then.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"The `{metadata.template_name}` template named your repository "
+            f"`{_shorten(error.project.slug)}`, but that name can't be used."
+        )
+        detail = (
+            f"{text}\n\n{self._list_docs_project_problems(error)}\n\n"
+            f"No {noun} was created. The template chooses this name, not "
+            "you, so trying again won't help until the template is fixed. "
+            f"{self._operator_follow_up()}"
+            "\n\nHere are the values you submitted, so you can paste them "
+            "back in once the template is fixed:"
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
+            *self._submitted_values_blocks(modal_values),
+        ]
+
+    def _list_docs_project_problems(
+        self, error: UnusableDocsProjectError
+    ) -> str:
+        """List each rule that a project's repository name or title breaks,
+        as a bullet.
+        """
+        return "\n".join(f"• {problem.reason}" for problem in error.problems)
 
     async def _report_github_repo_name_taken(
         self,

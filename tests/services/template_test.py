@@ -21,7 +21,7 @@ from cookiecutter.exceptions import FailedHookException
 from docverse.models import OrgRole
 from gidgethub import BadRequest
 from jinja2 import TemplateSyntaxError
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from rubin.repertoire import DiscoveryClient
 from safir.slack.webhook import SlackWebhookClient
 from structlog.testing import capture_logs
@@ -33,11 +33,13 @@ from templatebot.services.creationprogress import (
     ProjectCreationError,
 )
 from templatebot.services.docsregistration import (
+    DocsProjectField,
     DocverseAdminRoleMissingError,
     DocverseNotConfiguredError,
     DocverseOrganizationUnavailableError,
     DocverseSlugTakenError,
     GitHubProjectMismatchError,
+    UnusableDocsProjectError,
 )
 from templatebot.services.template import (
     MAX_SERIAL_ATTEMPTS,
@@ -2758,13 +2760,63 @@ async def test_failed_ltd_push_reports_the_ltd_product(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
-async def test_invalid_docverse_project_fails_preflight(
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("My_Docs", id="capitals-and-underscore"),
+        pytest.param("pipe_tasks", id="underscore"),
+        pytest.param("x.y", id="dot"),
+        pytest.param("x", id="one-character"),
+    ],
+)
+async def test_name_docverse_cannot_accept_fails_preflight(
+    name: str,
     respx_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
-    """A project Docverse would reject as invalid, such as one with a title
-    longer than Docverse allows, is found in preflight, before the
+    """A repository name the user chose that Docverse can't take as a slug
+    fails preflight with an error naming the repository name and Docverse's
+    whole rule for it, before anything is created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+
+    with pytest.raises(UnusableDocsProjectError) as exc_info:
+        await create_project(
+            template="docverse_document",
+            github_client=github_client,
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": name},
+            docverse=True,
+        )
+
+    error = exc_info.value
+    assert error.project.slug == name
+    assert error.github_owner == "lsst-sqre-testing"
+    assert error.fields == {DocsProjectField.repository_name}
+    [problem] = error.problems
+    assert "2 to 128 characters" in problem.reason
+    assert "lowercase letters, digits and hyphens" in problem.reason
+    assert "start and end with a letter or digit" in problem.reason
+    assert name in str(error)
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_title_docverse_cannot_accept_fails_preflight(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A title longer than Docverse allows fails preflight with an error
+    naming the title, Docverse's limit and the title's length, before the
     repository is created.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
@@ -2772,7 +2824,7 @@ async def test_invalid_docverse_project_fails_preflight(
     )
     docverse_route = mock_docverse(respx_mock)
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(UnusableDocsProjectError) as exc_info:
         await create_project(
             template="technote_docverse",
             github_client=github_client,
@@ -2780,9 +2832,92 @@ async def test_invalid_docverse_project_fails_preflight(
             docverse=True,
         )
 
+    error = exc_info.value
+    assert error.fields == {DocsProjectField.title}
+    [problem] = error.problems
+    assert "1 to 256 characters" in problem.reason
+    assert "300" in problem.reason
     assert github_client.created == []
     assert git_clone.pushes == []
     assert docverse_route.call_count == 0
+
+
+GAFAELFAWR_NAME_LIMIT = 64 - len("bot-gh-lsst-sqre-testing-")
+"""The longest repository name in ``lsst-sqre-testing`` whose Gafaelfawr bot
+username, ``bot-gh-lsst-sqre-testing-<name>``, fits Gafaelfawr's limit of 64
+characters.
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_name_too_long_for_a_gafaelfawr_username_fails_preflight(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A repository name whose Gafaelfawr bot username would be longer than
+    Gafaelfawr allows fails preflight, before the GitHub repository is
+    created, even though Docverse would take it as a slug. The error says
+    how long a name the repository's organization leaves room for.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    name = "d" * (GAFAELFAWR_NAME_LIMIT + 1)
+
+    with pytest.raises(UnusableDocsProjectError) as exc_info:
+        await create_project(
+            template="docverse_document",
+            github_client=github_client,
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": name},
+            docverse=True,
+        )
+
+    error = exc_info.value
+    assert error.fields == {DocsProjectField.repository_name}
+    [problem] = error.problems
+    assert "Gafaelfawr" in problem.reason
+    assert "64 characters" in problem.reason
+    assert "`lsst-sqre-testing`" in problem.reason
+    assert f"at most {GAFAELFAWR_NAME_LIMIT} characters" in problem.reason
+    assert f"bot-gh-lsst-sqre-testing-{name}" in str(error)
+    assert github_client.created == []
+    assert gafaelfawr_route.call_count == 0
+    assert docverse_route.call_count == 0
+    assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_name_at_the_gafaelfawr_username_limit_is_created(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A repository name whose Gafaelfawr bot username is exactly as long as
+    Gafaelfawr allows passes preflight, and its project is provisioned.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    name = "d" * GAFAELFAWR_NAME_LIMIT
+    mock_docverse_preflight(respx_mock, slug=name)
+
+    await create_project(
+        template="docverse_document",
+        github_client=github_client,
+        modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": name},
+        docverse=True,
+    )
+
+    assert [repo["name"] for repo in github_client.created] == [name]
+    assert gafaelfawr_route.call_count == 1
+    body = json.loads(gafaelfawr_route.calls[0].request.content)
+    assert body["repository"] == f"lsst-sqre-testing/{name}"
 
 
 @pytest.mark.asyncio

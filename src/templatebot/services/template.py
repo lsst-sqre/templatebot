@@ -72,6 +72,7 @@ __all__ = [
     "SkippedSerialNumber",
     "TemplateRenderError",
     "TemplateService",
+    "is_auto_numbered",
 ]
 
 MAX_SERIAL_ATTEMPTS = 3
@@ -257,12 +258,13 @@ async def _run_in_thread[**P, R](
         raise
 
 
-def _is_auto_numbered(template: ProjectTemplate) -> bool:
+def is_auto_numbered(template: BaseTemplate) -> bool:
     """Tell whether templatebot assigns the repository names of a template's
     projects itself, as a serial number in a document series.
 
     The user cannot choose such a name, so templatebot moves on to the next
-    number when the one it assigned turns out to be taken.
+    number when the one it assigned turns out to be taken, and a name it
+    assigned that can't be used at all is a fault of the template.
     """
     return template.name.startswith("technote_")
 
@@ -657,6 +659,13 @@ class TemplateService:
             chose is already taken in the template's Docverse organization,
             even by a soft-deleted project. Nothing has been created when
             this is raised.
+        UnusableDocsProjectError
+            Raised if the template registers its documentation with Docverse
+            and Docverse can't accept the repository name or the title, or
+            the bot username Gafaelfawr would derive from the repository is
+            too long. For an auto-numbered template, the repository name is
+            the one templatebot assigned. Nothing has been created when this
+            is raised.
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails in preflight any other way, such as a
             server error that outlasts the retries while it checks the
@@ -722,7 +731,7 @@ class TemplateService:
             # stops the creation while nothing exists yet: a render failure
             # raises TemplateRenderError, which propagates to the view
             # service's seam, since that seam owns the user-facing message.
-            if _is_auto_numbered(template):
+            if is_auto_numbered(template):
                 created = await self._create_numbered_repository(
                     template=template,
                     git_ref=git_ref,
@@ -881,6 +890,10 @@ class TemplateService:
         templatebot.storage.githubrepo.GitHubRepoNameConflictError
             Raised if GitHub refuses the repository because its name already
             exists. Nothing has been created when this is raised.
+        UnusableDocsProjectError
+            Raised if the documentation registration can't use the
+            repository name or the title. Nothing has been created when this
+            is raised.
         TemplateRenderError
             Raised if the template fails to render. Nothing has been created
             when this is raised.
@@ -1215,6 +1228,10 @@ class TemplateService:
         templatebot.storage.githubrepo.GitHubRepoNameConflictError
             Raised if GitHub refuses the repository because its name already
             exists. Nothing has been created when this is raised.
+        UnusableDocsProjectError
+            Raised if the documentation registration can't use the
+            repository name or the title. Nothing has been created when this
+            is raised.
         """
         # The documentation project is named for the repository. Document
         # templates have a title; any other template falls back to the
@@ -1226,7 +1243,9 @@ class TemplateService:
             or repository.name,
         )
         if docs_registrar is not None:
-            await docs_registrar.preflight_project(docs_project)
+            await docs_registrar.preflight_project(
+                docs_project, github_owner=repository.owner
+            )
 
         f = self._github_client_factory
         github_client = await f.create_installation_client_for_org(
@@ -1280,7 +1299,7 @@ class TemplateService:
             Raised if a ``latex_lsstdoc`` serial number is not a number.
             Nothing has been created when this is raised.
         """
-        if _is_auto_numbered(template):
+        if is_auto_numbered(template):
             # Technotes have automatically assigned repository/serial
             # numbers, assigned before this is called.
             return _NewRepository(

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import ClassVar
 
 from docverse.models import (
@@ -14,6 +16,7 @@ from docverse.models import (
     ProjectGitHubBindingCreate,
 )
 from httpx import codes
+from pydantic import ValidationError
 from structlog.stdlib import BoundLogger
 
 from templatebot.storage.docverseclient import (
@@ -22,9 +25,11 @@ from templatebot.storage.docverseclient import (
     DocverseNotDiscoveredError,
 )
 from templatebot.storage.gafaelfawrclient import (
+    GITHUB_BOT_USERNAME_MAX_LENGTH,
     GafaelfawrClient,
     GafaelfawrNotDiscoveredError,
     GitHubProject,
+    derive_github_bot_username,
 )
 from templatebot.storage.ltdclient import LtdClient
 from templatebot.templateannotation import (
@@ -37,6 +42,8 @@ from .creationprogress import CreationProgress, CreationStep
 __all__ = [
     "CreatedRepository",
     "DocsProject",
+    "DocsProjectField",
+    "DocsProjectProblem",
     "DocsRegistrar",
     "DocsSite",
     "DocverseAdminRoleMissingError",
@@ -47,6 +54,7 @@ __all__ = [
     "DocverseSlugTakenError",
     "GitHubProjectMismatchError",
     "LtdDocsRegistrar",
+    "UnusableDocsProjectError",
 ]
 
 _ORGANIZATION_UNAVAILABLE_STATUSES = frozenset(
@@ -58,6 +66,24 @@ Each is a setup problem: a missing organization, a token Docverse does not
 accept, or no role in the organization. Any other failure, such as a server
 error, is not.
 """
+
+
+def _docverse_length_limits(field: str) -> tuple[int, int]:
+    """Look up the shortest and longest value Docverse accepts for a field
+    of a new project.
+
+    Parameters
+    ----------
+    field
+        The field of Docverse's project creation request, such as ``slug``.
+
+    Returns
+    -------
+    tuple of int
+        The minimum and maximum lengths, from Docverse's own request model.
+    """
+    schema = ProjectCreate.model_json_schema()["properties"][field]
+    return schema["minLength"], schema["maxLength"]
 
 
 class DocverseNotConfiguredError(Exception):
@@ -185,6 +211,79 @@ class DocverseSlugTakenError(Exception):
             f"The slug {slug} is already taken by {holder} in the Docverse "
             f"organization {org}."
         )
+
+
+class DocsProjectField(Enum):
+    """A value of a new project that its documentation registration may be
+    unable to use.
+
+    This is not a `~enum.StrEnum`, whose ``title`` member would shadow
+    `str.title`.
+    """
+
+    repository_name = "repository_name"
+    """The repository's name, which is also the documentation project's
+    slug.
+    """
+
+    title = "title"
+    """The documentation project's title."""
+
+
+@dataclass(frozen=True)
+class DocsProjectProblem:
+    """Why a docs platform can't use one value of a new project."""
+
+    field: DocsProjectField
+    """The value that can't be used."""
+
+    reason: str
+    """The rule the value breaks, in terms the user who chose it can act on.
+
+    It never quotes the value itself, which may be too long to show.
+    """
+
+    detail: str
+    """What the check found, for operators."""
+
+
+class UnusableDocsProjectError(Exception):
+    """Raised in preflight when the documentation registration can't use the
+    new project's repository name or title.
+
+    The rules are checked before the GitHub repository is created, so
+    nothing has been created when this is raised.
+
+    Parameters
+    ----------
+    project
+        The documentation project, whose slug is the repository name.
+    github_owner
+        The GitHub organization the repository was to be created in.
+    problems
+        Every rule that the repository name or the title breaks.
+    """
+
+    def __init__(
+        self,
+        *,
+        project: DocsProject,
+        github_owner: str,
+        problems: Sequence[DocsProjectProblem],
+    ) -> None:
+        self.project = project
+        self.github_owner = github_owner
+        self.problems = tuple(problems)
+        details = "; ".join(problem.detail for problem in self.problems)
+        super().__init__(
+            f"The documentation of {github_owner}/{project.slug} can't be "
+            f"registered with this repository name or title: {details}"
+        )
+
+    @property
+    def fields(self) -> frozenset[DocsProjectField]:
+        """The values that can't be used."""
+        return frozenset(problem.field for problem in self.problems)
 
 
 class GitHubProjectMismatchError(Exception):
@@ -323,7 +422,9 @@ class DocsRegistrar(ABC):
         """
 
     @abstractmethod
-    async def preflight_project(self, project: DocsProject) -> None:
+    async def preflight_project(
+        self, project: DocsProject, *, github_owner: str
+    ) -> None:
         """Check that this project can be registered, before its repository
         is created.
 
@@ -334,6 +435,15 @@ class DocsRegistrar(ABC):
         ----------
         project
             The documentation project to register.
+        github_owner
+            The GitHub organization the project's repository is to be
+            created in.
+
+        Raises
+        ------
+        UnusableDocsProjectError
+            Raised if the docs platform can't use the project's repository
+            name or title.
         """
 
     @abstractmethod
@@ -412,7 +522,9 @@ class LtdDocsRegistrar(DocsRegistrar):
         # there is nothing to ask it.
         return frozenset()
 
-    async def preflight_project(self, project: DocsProject) -> None:
+    async def preflight_project(
+        self, project: DocsProject, *, github_owner: str
+    ) -> None:
         # LTD Keeper has nothing to check before the repository exists.
         return
 
@@ -551,20 +663,27 @@ class DocverseDocsRegistrar(DocsRegistrar):
         )
         return frozenset(project.slug for project in projects)
 
-    async def preflight_project(self, project: DocsProject) -> None:
+    async def preflight_project(
+        self, project: DocsProject, *, github_owner: str
+    ) -> None:
         """Check that the project can be created in the annotated Docverse
         organization.
 
-        The project must be valid for Docverse, and its slug must be free.
-        For an auto-numbered template, whose numbers with taken slugs were
-        ruled out from `list_taken_slugs`, the slug check catches a slug
-        taken since that listing.
+        Docverse must accept the project's slug and title, the bot username
+        Gafaelfawr derives for the repository's GitHub project must fit
+        Gafaelfawr's limit, and the slug must be free. For an auto-numbered
+        template, whose numbers with taken slugs were ruled out from
+        `list_taken_slugs`, the slug check catches a slug taken since that
+        listing.
 
         Raises
         ------
-        pydantic.ValidationError
+        UnusableDocsProjectError
             Raised if Docverse would reject the project's slug or title, for
-            example a title longer than Docverse allows.
+            example a slug with capital letters or a title longer than
+            Docverse allows, or if Gafaelfawr would refuse the bot username
+            it derives for the repository as too long. Each problem is
+            reported.
         DocverseSlugTakenError
             Raised if a project in the organization, live or soft-deleted,
             already has the project's slug.
@@ -575,12 +694,127 @@ class DocverseDocsRegistrar(DocsRegistrar):
             Raised if Docverse could not be reached after the retries are
             exhausted.
         """
-        # The request model validates the slug and title the way Docverse
-        # does. Building it in register would only find an invalid project
-        # once its repository exists.
-        ProjectCreate(slug=project.slug, title=project.title)
+        # Both services would only reject these values once the repository
+        # exists, so they are checked here first.
+        problems = [
+            *self._check_docverse_accepts(project),
+            *self._check_bot_username_fits(project, github_owner=github_owner),
+        ]
+        if problems:
+            raise UnusableDocsProjectError(
+                project=project, github_owner=github_owner, problems=problems
+            )
         await self._check_slug_is_free(project)
         self._logger.info("docs_preflight_passed", docverse_slug=project.slug)
+
+    def _check_docverse_accepts(
+        self, project: DocsProject
+    ) -> list[DocsProjectProblem]:
+        """Check that Docverse accepts the project's slug and title.
+
+        The request model validates them the way Docverse does.
+
+        Returns
+        -------
+        list of DocsProjectProblem
+            Docverse's rule for each value it would reject, if any.
+        """
+        try:
+            ProjectCreate(slug=project.slug, title=project.title)
+        except ValidationError as e:
+            problems = []
+            for error in e.errors():
+                match error["loc"]:
+                    case ("slug",):
+                        problems.append(self._slug_problem(error["msg"]))
+                    case ("title",):
+                        problems.append(
+                            self._title_problem(project, error["msg"])
+                        )
+                    case _:
+                        # Only the slug and the title are set, so anything
+                        # else is a bug rather than the user's to fix.
+                        raise
+            return problems
+        return []
+
+    def _slug_problem(self, message: str) -> DocsProjectProblem:
+        """Describe Docverse's rule for a slug, which is the repository
+        name.
+
+        The whole rule is given, whichever part of it the name breaks, so
+        that the user's next name doesn't break another part.
+        """
+        min_length, max_length = _docverse_length_limits("slug")
+        return DocsProjectProblem(
+            field=DocsProjectField.repository_name,
+            # Docverse's pattern for a slug is ^[a-z0-9][a-z0-9-]*[a-z0-9]$.
+            reason=(
+                "Docverse uses the repository name as the project's slug, "
+                f"which must be {min_length} to {max_length} characters "
+                "long, use only lowercase letters, digits and hyphens, and "
+                "start and end with a letter or digit."
+            ),
+            detail=f"Docverse rejects the slug: {message}",
+        )
+
+    def _title_problem(
+        self, project: DocsProject, message: str
+    ) -> DocsProjectProblem:
+        """Describe Docverse's rule for a title."""
+        min_length, max_length = _docverse_length_limits("title")
+        return DocsProjectProblem(
+            field=DocsProjectField.title,
+            reason=(
+                f"Docverse needs a title of {min_length} to {max_length} "
+                f"characters, and this one has {len(project.title)}."
+            ),
+            detail=f"Docverse rejects the title: {message}",
+        )
+
+    def _check_bot_username_fits(
+        self, project: DocsProject, *, github_owner: str
+    ) -> list[DocsProjectProblem]:
+        """Check that the bot username Gafaelfawr derives for the
+        repository's GitHub project fits Gafaelfawr's limit.
+
+        Gafaelfawr refuses a longer username when the project is
+        provisioned, which is once the repository exists.
+
+        Returns
+        -------
+        list of DocsProjectProblem
+            Gafaelfawr's rule, if the username is too long.
+        """
+        username = derive_github_bot_username(f"{github_owner}/{project.slug}")
+        if len(username) <= GITHUB_BOT_USERNAME_MAX_LENGTH:
+            return []
+        # The owner's part of the username, then a hyphen, leaves this much
+        # room for the repository name.
+        room = (
+            GITHUB_BOT_USERNAME_MAX_LENGTH
+            - len(derive_github_bot_username(github_owner))
+            - 1
+        )
+        return [
+            DocsProjectProblem(
+                field=DocsProjectField.repository_name,
+                reason=(
+                    "Gafaelfawr, which lets the repository's GitHub Actions "
+                    "upload its documentation, names a bot user after the "
+                    "repository and its organization, and that name can "
+                    f"have at most {GITHUB_BOT_USERNAME_MAX_LENGTH} "
+                    f"characters. In the `{github_owner}` organization, that "
+                    "leaves room for a repository name of at most "
+                    f"{room} characters."
+                ),
+                detail=(
+                    f"Gafaelfawr's bot username {username} would have "
+                    f"{len(username)} characters, more than the "
+                    f"{GITHUB_BOT_USERNAME_MAX_LENGTH} Gafaelfawr allows"
+                ),
+            )
+        ]
 
     async def _check_organization(self) -> None:
         """Check that the annotated organization exists and templatebot's

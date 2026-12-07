@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
 import httpx
@@ -25,6 +28,7 @@ from templatebot.services.docsregistration import (
     DocverseAdminRoleMissingError,
     DocverseNotConfiguredError,
     DocverseOrganizationUnavailableError,
+    UnusableDocsProjectError,
 )
 from templatebot.services.slackview import SlackViewService
 from templatebot.services.template import (
@@ -1318,6 +1322,317 @@ async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
         for entry in logs
         if entry["event"] == "project_creation_abandoned"
     ]
+
+
+@dataclass(frozen=True)
+class UnusableValueCase:
+    """A repository name or title the user chose that the Docverse
+    registration can't use.
+    """
+
+    modal_values: dict[str, str]
+    """The modal values to submit for ``docverse_document``."""
+
+    subject: str
+    """How the user's message names what can't be used."""
+
+    rule: str
+    """Part of the rule the user's message states."""
+
+    retry: str
+    """What the user is asked to choose again."""
+
+    fields: list[str]
+    """The values the warning log names as unusable."""
+
+
+UNUSABLE_VALUE_CASES = [
+    pytest.param(
+        UnusableValueCase(
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": "My_Docs"},
+            subject="The repository name `My_Docs` can't be used",
+            rule="lowercase letters, digits and hyphens",
+            retry="different name",
+            fields=["repository_name"],
+        ),
+        id="docverse-slug-pattern",
+    ),
+    pytest.param(
+        UnusableValueCase(
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": "x"},
+            subject="The repository name `x` can't be used",
+            rule="2 to 128 characters",
+            retry="different name",
+            fields=["repository_name"],
+        ),
+        id="one-character-name",
+    ),
+    pytest.param(
+        UnusableValueCase(
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"title": "x" * 300},
+            subject="The title you entered can't be used",
+            rule="title of 1 to 256 characters, and this one has 300",
+            retry="different title",
+            fields=["title"],
+        ),
+        id="long-title",
+    ),
+    pytest.param(
+        UnusableValueCase(
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": "d" * 40},
+            subject=f"The repository name `{'d' * 40}` can't be used",
+            rule="repository name of at most 39 characters",
+            retry="different name",
+            fields=["repository_name"],
+        ),
+        id="long-gafaelfawr-username",
+    ),
+    pytest.param(
+        UnusableValueCase(
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES
+            | {"name": "My_Docs", "title": "x" * 300},
+            subject=(
+                "The repository name `My_Docs` and the title you entered "
+                "can't be used"
+            ),
+            rule="title of 1 to 256 characters",
+            retry="different name and title",
+            fields=["repository_name", "title"],
+        ),
+        id="name-and-title",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+@pytest.mark.parametrize("case", UNUSABLE_VALUE_CASES)
+async def test_unusable_chosen_value_tells_the_user_the_rule(
+    case: UnusableValueCase,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A repository name or title the user chose that Docverse or Gafaelfawr
+    can't use stops the creation in preflight: the user hears which value
+    can't be used, the rule it breaks, and that nothing was created, and the
+    submission ends without an error.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+
+    await submit_docverse_document(
+        github_client, modal_values=case.modal_values
+    )
+
+    assert github_client.created == []
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    guidance = blocks[0]["text"]["text"]
+    assert case.subject in guidance
+    assert case.rule in guidance
+    assert "No project was created" in guidance
+    assert f"Try again with a {case.retry}" in guidance
+    assert "#dm-square" not in guidance
+    assert "Sorry, something went wrong" not in guidance
+    # The submitted modal values, dumped for the user to paste back.
+    assert "lsst-sqre-testing" in submitted_values_dump(blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+@pytest.mark.parametrize("case", UNUSABLE_VALUE_CASES)
+async def test_unusable_chosen_value_logs_a_warning_without_an_alert(
+    case: UnusableValueCase,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A repository name or title the user chose that can't be used is
+    theirs to change, so it is logged as a warning naming the repository
+    and the unusable values, without an operator alert or an
+    abandoned-creation marker.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+
+    with capture_logs() as logs:
+        await submit_docverse_document(
+            FakeGitHubClient(),
+            alert_webhook=ALERT_WEBHOOK_URL,
+            modal_values=case.modal_values,
+        )
+
+    assert alert_route.call_count == 0
+    events = [
+        entry for entry in logs if entry["event"] == "docs_project_unusable"
+    ]
+    assert len(events) == 1
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["template"] == "docverse_document"
+    assert events[0]["user"] == USER_ID
+    assert events[0]["github_repo"] == (
+        f"lsst-sqre-testing/{case.modal_values['name']}"
+    )
+    assert events[0]["unusable_fields"] == case.fields
+    assert not [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_very_long_unusable_name_is_shortened_in_the_message(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A repository name too long to quote in full is shortened where the
+    message names it, so the message stays within Slack's limits, and the
+    name is still handed back in full with the submitted values.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    name = "d" * 3000
+
+    await submit_docverse_document(
+        FakeGitHubClient(),
+        modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES | {"name": name},
+    )
+
+    blocks = checked_blocks(route.calls[-1].request)
+    guidance = blocks[0]["text"]["text"]
+    assert "The repository name `ddd" in guidance
+    assert name not in guidance
+    assert "2 to 128 characters" in guidance
+    assert "at most 39 characters" in guidance
+    assert escaped(name) in submitted_values_dump(blocks)
+
+
+def docverse_technote_with_series(
+    tmp_path: Path, series: str
+) -> ProjectTemplate:
+    """Copy the ``technote_docverse`` test data, with its one series preset
+    set to another series, under the same template name.
+    """
+    template_dir = tmp_path / "technote_docverse"
+    shutil.copytree(
+        TEMPLATES_DIR / "project_templates" / "technote_docverse",
+        template_dir,
+    )
+    config = template_dir / "templatekit.yaml"
+    config.write_text(
+        config.read_text().replace('series: "TESTN"', f'series: "{series}"')
+    )
+    return ProjectTemplate(str(template_dir))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_unusable_assigned_name_alerts_the_operator(
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+) -> None:
+    """For an auto-numbered template the user can't change the repository
+    name, so a name templatebot assigned that can't be used is an abandoned
+    creation: the operators get the alert naming the problem, the marker log
+    records it, the user hears the template is at fault, and the error
+    propagates.
+    """
+    github_client = FakeGitHubClient()
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    # A series this long names repositories whose Gafaelfawr bot usernames
+    # are longer than Gafaelfawr allows.
+    series = "TESTN" * 8
+    name = f"{series.lower()}-001"
+
+    with (
+        capture_logs() as logs,
+        pytest.raises(UnusableDocsProjectError),
+    ):
+        await submit_view(
+            template=docverse_technote_with_series(tmp_path, series),
+            github_client=github_client,
+            metadata=make_metadata(
+                template_name="technote_docverse", template_type="project"
+            ),
+            modal_values=DOCVERSE_MODAL_VALUES,
+            alert_webhook=ALERT_WEBHOOK_URL,
+            docverse=True,
+        )
+
+    assert github_client.created == []
+    assert alert_route.call_count == 1
+    alert = alert_route.calls[-1].request.content.decode()
+    assert "Abandoned" in alert
+    assert "UnusableDocsProjectError" in alert
+    assert f"bot-gh-lsst-sqre-testing-{name}" in alert
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "UnusableDocsProjectError"
+    assert not [
+        entry for entry in logs if entry["event"] == "docs_project_unusable"
+    ]
+    # The opening status update, then the report -- and nothing after it.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert f"named your repository `{name}`" in report
+    assert "at most" in report
+    assert "No project was created" in report
+    assert "won't help until the template is fixed" in report
+    assert "operators have been notified" in report
+    assert "A Docverse technote" in report
+    assert "Sorry, something went wrong" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_unusable_title_of_an_auto_numbered_template_is_the_users(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The user enters the title even when templatebot assigns the
+    repository name, so a title that can't be used is theirs to change: a
+    message saying so and a warning, without an operator alert.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+
+    with capture_logs() as logs:
+        await submit_docverse_technote(
+            FakeGitHubClient(),
+            alert_webhook=ALERT_WEBHOOK_URL,
+            modal_values=DOCVERSE_MODAL_VALUES | {"title": "x" * 300},
+        )
+
+    assert alert_route.call_count == 0
+    assert [
+        entry for entry in logs if entry["event"] == "docs_project_unusable"
+    ]
+    report = route.calls[-1].request.content.decode()
+    assert "The title you entered can't be used" in report
+    assert "Try again with a different title" in report
 
 
 @pytest.mark.asyncio

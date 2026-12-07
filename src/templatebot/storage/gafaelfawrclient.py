@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -15,13 +16,48 @@ from .retry import retry_async
 from .safirerror import parse_safir_error
 
 __all__ = [
+    "GITHUB_BOT_USERNAME_MAX_LENGTH",
     "GafaelfawrApiError",
     "GafaelfawrClient",
     "GafaelfawrNotDiscoveredError",
     "GitHubProject",
     "GitHubProjectGroup",
     "ProvisionedGitHubProject",
+    "derive_github_bot_username",
 ]
+
+GITHUB_BOT_USERNAME_MAX_LENGTH = 64
+"""The longest bot username Gafaelfawr derives for a GitHub project.
+
+Gafaelfawr refuses to provision a project whose derived username is longer,
+with a 422 ``invalid_username`` error.
+"""
+
+
+def derive_github_bot_username(repository: str) -> str:
+    """Derive the bot username Gafaelfawr gives a provisioned GitHub
+    project.
+
+    This mirrors ``GitHubProjectService._resolve_username`` in Gafaelfawr,
+    which always derives the username of a project provisioned from a
+    template: ``bot-gh-`` followed by the repository, lowercased, with each
+    run of characters other than letters and digits replaced by a hyphen
+    and no hyphen at either end. The result always matches Gafaelfawr's
+    pattern for GitHub bot usernames, so only its length can make
+    Gafaelfawr refuse it (see `GITHUB_BOT_USERNAME_MAX_LENGTH`).
+
+    Parameters
+    ----------
+    repository
+        The GitHub repository, as ``owner/name``.
+
+    Returns
+    -------
+    str
+        The bot username, such as ``bot-gh-lsst-sqre-sqr-062``.
+    """
+    derived = re.sub("[^a-z0-9]+", "-", repository.lower())
+    return "bot-gh-" + derived.strip("-")
 
 
 class GafaelfawrNotDiscoveredError(Exception):

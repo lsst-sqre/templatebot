@@ -18,6 +18,7 @@ from templatebot.storage.gafaelfawrclient import (
     GafaelfawrApiError,
     GafaelfawrClient,
     GafaelfawrNotDiscoveredError,
+    derive_github_bot_username,
 )
 from templatebot.storage.retry import MAX_ATTEMPTS
 from tests.support.docverse import REPERTOIRE_URL, mock_discovery
@@ -359,3 +360,24 @@ async def test_gafaelfawr_missing_from_discovery(
 
     assert "gafaelfawr" in str(exc_info.value)
     assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("repository", "username"),
+    [
+        ("lsst-sqre-testing/testn-001", "bot-gh-lsst-sqre-testing-testn-001"),
+        ("LSST-SQRE/My_Docs", "bot-gh-lsst-sqre-my-docs"),
+        ("lsst/pipe_tasks", "bot-gh-lsst-pipe-tasks"),
+        ("lsst-sqre/x..y--z", "bot-gh-lsst-sqre-x-y-z"),
+        ("lsst-sqre/.github", "bot-gh-lsst-sqre-github"),
+        ("lsst-sqre/docs-", "bot-gh-lsst-sqre-docs"),
+    ],
+)
+def test_github_bot_username_is_derived_as_gafaelfawr_does(
+    repository: str, username: str
+) -> None:
+    """The bot username is ``bot-gh-`` and the repository lowercased, with
+    each run of characters other than letters and digits a single hyphen,
+    and none at either end.
+    """
+    assert derive_github_bot_username(repository) == username
