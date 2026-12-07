@@ -2,6 +2,13 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-0.7.3'></a>
+## 0.7.3 (2026-12-07)
+
+### Bug fixes
+
+- Creating a project from the `latex_lsstdoc` template works again. Since [lsst/templates](https://github.com/lsst/templates) replaced the template's free-text handle field with a "Document series" menu and a serial number field, every creation failed with `KeyError: 'handle'` before anything was created, because templatebot still read the handle from the submitted values. Templatebot now names the repository and the LSST the Docs product from the series and serial number, and the template derives the handle from them when it is rendered. A serial number that is not all digits, such as `RDO-171` or `171 draft`, stops the creation before anything is created; surrounding whitespace is ignored.
+
 <a id='changelog-0.7.2'></a>
 ## 0.7.2 (2026-11-19)
 
