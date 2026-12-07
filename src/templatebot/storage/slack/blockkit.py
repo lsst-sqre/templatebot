@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, Field, model_validator
 
 __all__ = [
+    "SECTION_TEXT_MAX_LENGTH",
     "SlackBlock",
     "SlackConfirmationDialogObject",
     "SlackContextBlock",
@@ -23,6 +24,9 @@ __all__ = [
     "SlackTextObjectBase",
     "SlackTextObjectType",
 ]
+
+SECTION_TEXT_MAX_LENGTH = 3000
+"""Slack's limit on the length of a section block's text, in characters."""
 
 block_id_field: str | None = Field(
     None,
@@ -109,8 +113,10 @@ class SlackSectionBlock(BaseModel):
     @model_validator(mode="after")
     def validate_text_length(self) -> Self:
         """Ensure that the text length is not more than 3000 characters."""
-        if self.text and len(self.text.text) > 3000:
-            raise ValueError("The length of the text must be <= 3000.")
+        if self.text and len(self.text.text) > SECTION_TEXT_MAX_LENGTH:
+            raise ValueError(
+                f"The length of the text must be <= {SECTION_TEXT_MAX_LENGTH}."
+            )
         return self
 
 

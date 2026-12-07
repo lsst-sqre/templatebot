@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 
 import httpx
 import httpx2
@@ -1053,7 +1053,10 @@ def git_clone(monkeypatch: pytest.MonkeyPatch) -> FakeGitClone:
 
 
 async def submit_docverse_technote(
-    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+    github_client: FakeGitHubClient,
+    *,
+    alert_webhook: str | None = None,
+    modal_values: dict[str, str] = DOCVERSE_MODAL_VALUES,
 ) -> None:
     """Submit a technote modal for the Docverse-annotated template, with
     Docverse registration configured.
@@ -1066,7 +1069,7 @@ async def submit_docverse_technote(
         metadata=make_metadata(
             template_name="technote_docverse", template_type="project"
         ),
-        modal_values=DOCVERSE_MODAL_VALUES,
+        modal_values=modal_values,
         alert_webhook=alert_webhook,
         docverse=True,
     )
@@ -1201,7 +1204,10 @@ async def test_docverse_role_without_admin_alert_names_the_missing_role(
 
 
 async def submit_docverse_document(
-    github_client: FakeGitHubClient, *, alert_webhook: str | None = None
+    github_client: FakeGitHubClient,
+    *,
+    alert_webhook: str | None = None,
+    modal_values: dict[str, str] = DOCVERSE_DOCUMENT_MODAL_VALUES,
 ) -> None:
     """Submit a document modal for the Docverse-annotated template whose
     repository name the user chooses, with Docverse registration
@@ -1215,7 +1221,7 @@ async def submit_docverse_document(
         metadata=make_metadata(
             template_name="docverse_document", template_type="project"
         ),
-        modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES,
+        modal_values=modal_values,
         alert_webhook=alert_webhook,
         docverse=True,
     )
@@ -2044,3 +2050,444 @@ async def test_no_free_serial_number_alert_says_why_each_was_skipped(
         "002: GitHub name conflict\n"
         "003: Docverse slug taken in rubin by a soft-deleted project"
     )
+
+
+SLACK_SECTION_TEXT_LIMIT = 3000
+"""Slack's limit on the text of a section block, in characters."""
+
+SLACK_BLOCKS_LIMIT = 50
+"""Slack's limit on the number of blocks in a message."""
+
+LONG_VALUE = 'A "quoted" line, a back\\slash and a line break.\n' * 64
+"""A textarea value over 3000 characters, even before JSON escapes its
+quotes, backslashes and line breaks for the dump of submitted values.
+"""
+
+
+def checked_blocks(request: httpx.Request) -> list[dict[str, Any]]:
+    """Get the blocks of a Slack message, checking that Slack accepts their
+    number and the length of each one's text.
+    """
+    blocks: list[dict[str, Any]] = json.loads(request.content)["blocks"]
+    assert len(blocks) <= SLACK_BLOCKS_LIMIT
+    for block in blocks:
+        assert len(block["text"]["text"]) <= SLACK_SECTION_TEXT_LIMIT
+    return blocks
+
+
+def submitted_values_dump(blocks: list[dict[str, Any]]) -> str:
+    """Join the code blocks of a failure message back into the dump of the
+    submitted values, without its line breaks.
+
+    The dump may be split between lines or inside a line, so line breaks are
+    dropped to compare what it says.
+    """
+    code = [
+        text.removeprefix("```\n").removesuffix("\n```")
+        for block in blocks
+        if (text := block["text"]["text"]).startswith("```")
+    ]
+    return "".join(code).replace("\n", "")
+
+
+def escaped(value: str) -> str:
+    """Render a value as it appears in the dump of submitted values."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_long_values_still_report_a_partial_creation(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A submitted value too long for one Slack block doesn't cost the
+    report of a creation that failed after its repository was created: the
+    marker log and the operator alert name the repository, and the user's
+    message carries every value, split across blocks Slack accepts.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with capture_logs() as logs, pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(),
+            alert_webhook=ALERT_WEBHOOK_URL,
+            modal_values=DOCVERSE_MODAL_VALUES | {"description": LONG_VALUE},
+        )
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["failed_step"] == "provision_gafaelfawr_project"
+    assert markers[0]["github_repo_url"] == DOCVERSE_REPO_URL
+    assert alert_route.call_count == 1
+    fields = alert_fields(alert_route.calls[-1].request)
+    assert fields["Repository"] == DOCVERSE_REPO_URL
+    # The opening status update, then the report.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    assert DOCVERSE_REPO_URL in blocks[0]["text"]["text"]
+    assert escaped(LONG_VALUE) in submitted_values_dump(blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_long_values_still_report_a_preflight_failure(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A submitted value too long for one Slack block doesn't cost the
+    report of a preflight failure: the marker log and the operator alert
+    are there, and the user's message carries every value.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock, organization=safir_error(404, "not_found")
+    )
+
+    with (
+        capture_logs() as logs,
+        pytest.raises(DocverseOrganizationUnavailableError),
+    ):
+        await submit_docverse_technote(
+            FakeGitHubClient(),
+            alert_webhook=ALERT_WEBHOOK_URL,
+            modal_values=DOCVERSE_MODAL_VALUES | {"description": LONG_VALUE},
+        )
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["error_type"] == "DocverseOrganizationUnavailableError"
+    assert alert_route.call_count == 1
+    # The opening status update, then the report.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    assert "No project was created" in blocks[0]["text"]["text"]
+    assert escaped(LONG_VALUE) in submitted_values_dump(blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_long_values_still_report_a_taken_repository_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A submitted value too long for one Slack block doesn't cost the user
+    the message that the repository name they chose is taken.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testapp"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs:
+        await submit_project(
+            "safir_fastapi_app",
+            github_client=github_client,
+            modal_values=MODAL_VALUES | {"summary": LONG_VALUE},
+        )
+
+    assert [
+        entry for entry in logs if entry["event"] == "github_repo_name_taken"
+    ]
+    # The opening status update, then the report.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    assert "`testapp` already exists" in blocks[0]["text"]["text"]
+    assert escaped(LONG_VALUE) in submitted_values_dump(blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_long_values_still_report_a_taken_docverse_slug(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A submitted value too long for one Slack block doesn't cost the user
+    the message that the document name they chose is taken in Docverse.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_docverse_preflight(
+        respx_mock,
+        slug=DOCVERSE_DOCUMENT_SLUG,
+        project=taken_docverse_project(slug=DOCVERSE_DOCUMENT_SLUG),
+    )
+
+    with capture_logs() as logs:
+        await submit_docverse_document(
+            FakeGitHubClient(),
+            modal_values=DOCVERSE_DOCUMENT_MODAL_VALUES
+            | {"description": LONG_VALUE},
+        )
+
+    assert [entry for entry in logs if entry["event"] == "docverse_slug_taken"]
+    # The opening status update, then the report.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    assert "already in use in Docverse" in blocks[0]["text"]["text"]
+    assert escaped(LONG_VALUE) in submitted_values_dump(blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_long_values_still_report_an_unknown_author_id(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A submitted value too long for one Slack block doesn't cost the user
+    their guidance for an unknown author ID, nor the operator the alert.
+    """
+    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with capture_logs() as logs:
+        await submit_author_lookup_technote(
+            alert_webhook=ALERT_WEBHOOK_URL,
+            modal_values=AUTHOR_MODAL_VALUES | {"description": LONG_VALUE},
+        )
+
+    assert [entry for entry in logs if entry["event"] == "author_id_not_found"]
+    assert alert_route.call_count == 1
+    # The opening status update, then the guidance.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    assert "authordb.yaml" in blocks[0]["text"]["text"]
+    assert escaped(LONG_VALUE) in submitted_values_dump(blocks)
+
+
+SLACK_MESSAGE_BLOCKS_TEXT_BUDGET = 12_000
+"""How much text the blocks of one message may add up to, in characters.
+
+Slack refuses a message whose blocks add up to too much text
+(``msg_blocks_too_long``) without documenting where the limit is; it has
+been seen at around 13,200 characters.
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_too_many_long_values_are_visibly_cut_off(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Values too long to show in one Slack message, even split across
+    blocks, are cut off with a note saying so, and the message stays small
+    enough for Slack to accept.
+    """
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testapp"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    long_values = {f"field_{i:02d}": LONG_VALUE for i in range(20)}
+
+    await submit_project(
+        "safir_fastapi_app",
+        github_client=github_client,
+        modal_values=MODAL_VALUES | long_values,
+    )
+
+    blocks = checked_blocks(route.calls[-1].request)
+    texts = [block["text"]["text"] for block in blocks]
+    assert sum(len(text) for text in texts) <= SLACK_MESSAGE_BLOCKS_TEXT_BUDGET
+    assert "`testapp` already exists" in texts[0]
+    # The values that fit are still there, starting from the first.
+    assert escaped("A test application.") in submitted_values_dump(blocks)
+    assert "too long to show in full" in texts[-1]
+
+
+def explode(*args: Any, **kwargs: Any) -> NoReturn:
+    """Stand in for a user-message formatter with a bug."""
+    raise RuntimeError("formatting exploded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_failing_user_message_leaves_the_log_and_the_alert(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bug building the user's message costs the operator neither the
+    marker log nor the alert, and doesn't mask the error that abandoned the
+    creation: it is logged as an error of its own.
+    """
+    monkeypatch.setattr(
+        SlackViewService, "_format_partial_creation_message", explode
+    )
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with (
+        capture_logs() as logs,
+        pytest.raises(ProjectCreationError) as exc_info,
+    ):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    assert exc_info.value.step is CreationStep.provision_gafaelfawr_project
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["failed_step"] == "provision_gafaelfawr_project"
+    assert markers[0]["github_repo_url"] == DOCVERSE_REPO_URL
+    assert alert_route.call_count == 1
+    fields = alert_fields(alert_route.calls[-1].request)
+    assert fields["Repository"] == DOCVERSE_REPO_URL
+    failures = [
+        entry
+        for entry in logs
+        if entry["event"] == "slack_failure_report_format_failed"
+    ]
+    assert len(failures) == 1
+    assert failures[0]["log_level"] == "error"
+    assert failures[0]["template"] == "technote_docverse"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_failing_user_message_falls_back_to_a_generic_one(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the user's message can't be built, they still hear that
+    something went wrong, rather than being left with "I'm creating your new
+    project...", and nothing in it claims that nothing was created.
+    """
+    monkeypatch.setattr(
+        SlackViewService, "_format_partial_creation_message", explode
+    )
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(FakeGitHubClient())
+
+    # The opening status update, then the fallback report.
+    assert route.call_count == 2
+    blocks = checked_blocks(route.calls[-1].request)
+    report = blocks[0]["text"]["text"]
+    assert "Sorry, something went wrong" in report
+    assert "technote_docverse" in report
+    assert "#dm-square" in report
+    assert "othing was created" not in report
+    assert "No project was created" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_failing_user_message_for_a_taken_name_is_logged(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bug building the message for a taken repository name leaves its
+    warning in place and ends the submission without an error, as a taken
+    name always does, with the bug logged as an error of its own.
+    """
+    monkeypatch.setattr(
+        SlackViewService, "_format_github_repo_name_taken_message", explode
+    )
+    github_client = FakeGitHubClient()
+    github_client.taken = {"testapp"}
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs:
+        await submit_project(
+            "safir_fastapi_app",
+            github_client=github_client,
+            modal_values=dict(MODAL_VALUES),
+        )
+
+    events = [entry["event"] for entry in logs]
+    assert "github_repo_name_taken" in events
+    assert "slack_failure_report_format_failed" in events
+    # The opening status update, then the fallback report.
+    assert route.call_count == 2
+    report = route.calls[-1].request.content.decode()
+    assert "Sorry, something went wrong" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_unexpected_delivery_error_does_not_mask_the_original_error(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected error delivering the user's message, beyond the Slack
+    failures the fallback to a new message handles, is logged as an error
+    and swallowed, so the error that abandoned the creation still
+    propagates, after its marker log and operator alert.
+    """
+
+    async def broken_post(*args: Any, **kwargs: Any) -> NoReturn:
+        raise RuntimeError("delivery exploded")
+
+    monkeypatch.setattr(
+        SlackWebApiClient, "send_chat_post_message", broken_post
+    )
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock)
+    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+
+    with capture_logs() as logs, pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    assert markers[0]["github_repo_url"] == DOCVERSE_REPO_URL
+    assert alert_route.call_count == 1
+    errors = [
+        entry
+        for entry in logs
+        if entry["event"] == "slack_failure_report_error"
+    ]
+    assert len(errors) == 1
+    assert errors[0]["log_level"] == "error"

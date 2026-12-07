@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from functools import partial
 
 from httpx2 import HTTPError
 from rubin.squarebot.models.kafka import SquarebotSlackViewSubmissionValue
@@ -31,6 +33,7 @@ from templatebot.storage.slack import (
     SlackWebApiClient,
 )
 from templatebot.storage.slack.blockkit import (
+    SECTION_TEXT_MAX_LENGTH,
     SlackBlock,
     SlackMrkdwnTextObject,
     SlackSectionBlock,
@@ -69,6 +72,23 @@ Opening this URL starts a pull request adding an author, which is the only
 way a missing author ID gets fixed.
 """
 
+SUBMITTED_VALUES_MAX_BLOCKS = 3
+"""The most code blocks the dump of a user's submitted values may fill.
+
+Besides its limit on each block, Slack refuses a message whose blocks add up
+to too much text (``msg_blocks_too_long``). It doesn't document that limit,
+which has been seen at around 13,200 characters, so the dump is kept well
+under it, with room for the rest of the message.
+"""
+
+type UserMessageFormatter = Callable[[], tuple[str, list[SlackBlock]]]
+"""Build the text and blocks of the Slack message reporting a failure to the
+user.
+
+Failure paths hand the reporter one of these rather than a finished message,
+so the message is only built once the failure is on record for operators.
+"""
+
 
 def _service_error_type(error: Exception) -> tuple[str, str] | None:
     """Find the error type a Gafaelfawr or Docverse error response carried.
@@ -93,6 +113,38 @@ def _service_error_type(error: Exception) -> tuple[str, str] | None:
             return "Docverse", error_type
         case _:
             return None
+
+
+def _split_lines(text: str, max_length: int) -> list[str]:
+    """Split text into pieces of at most ``max_length`` characters.
+
+    Pieces break between lines where they can, dropping the line break, and
+    inside a line only when that line alone is longer than ``max_length``.
+
+    Parameters
+    ----------
+    text
+        The text to split.
+    max_length
+        The most characters a piece may have.
+
+    Returns
+    -------
+    list of str
+        The pieces, in order.
+    """
+    pieces: list[str] = []
+    for line in text.split("\n"):
+        # An empty line still gets a piece, so it isn't lost.
+        for start in range(0, max(len(line), 1), max_length):
+            segment = line[start : start + max_length]
+            # Only the last segment of a line can be shorter than the
+            # maximum, so a line break is only ever restored between lines.
+            if pieces and len(pieces[-1]) + 1 + len(segment) <= max_length:
+                pieces[-1] += "\n" + segment
+            else:
+                pieces.append(segment)
+    return pieces
 
 
 def _code_list(items: list[str]) -> str:
@@ -206,8 +258,10 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_author_service_error_message(
-                    metadata=private_metadata, modal_values=modal_values
+                user_message=partial(
+                    self._format_author_service_error_message,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
                 ),
             )
             raise
@@ -221,8 +275,10 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_template_render_error_message(
-                    metadata=private_metadata, modal_values=modal_values
+                user_message=partial(
+                    self._format_template_render_error_message,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
                 ),
             )
             raise
@@ -235,8 +291,10 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_template_annotation_error_message(
-                    metadata=private_metadata, modal_values=modal_values
+                user_message=partial(
+                    self._format_template_annotation_error_message,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
                 ),
             )
             raise
@@ -247,8 +305,10 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_docverse_not_configured_message(
-                    metadata=private_metadata, modal_values=modal_values
+                user_message=partial(
+                    self._format_docverse_not_configured_message,
+                    metadata=private_metadata,
+                    modal_values=modal_values,
                 ),
             )
             raise
@@ -262,7 +322,8 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_docverse_org_error_message(
+                user_message=partial(
+                    self._format_docverse_org_error_message,
                     error=e,
                     metadata=private_metadata,
                     modal_values=modal_values,
@@ -302,7 +363,8 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_no_free_serial_number_message(
+                user_message=partial(
+                    self._format_no_free_serial_number_message,
                     error=e,
                     metadata=private_metadata,
                     modal_values=modal_values,
@@ -319,7 +381,8 @@ class SlackViewService:
                 error=e,
                 metadata=private_metadata,
                 user_id=payload.user.id,
-                user_message=self._format_partial_creation_message(
+                user_message=partial(
+                    self._format_partial_creation_message,
                     error=e,
                     metadata=private_metadata,
                     modal_values=modal_values,
@@ -411,10 +474,15 @@ class SlackViewService:
                     error=error, metadata=metadata, user_id=user_id
                 )
             )
-        text, blocks = self._format_author_not_found_message(
-            error=error, metadata=metadata, modal_values=modal_values
+        await self._report_to_user(
+            message=partial(
+                self._format_author_not_found_message,
+                error=error,
+                metadata=metadata,
+                modal_values=modal_values,
+            ),
+            metadata=metadata,
         )
-        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
 
     def _format_author_not_found_alert(
         self,
@@ -471,24 +539,45 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=guidance)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
-    def _submitted_values_block(
+    def _submitted_values_blocks(
         self, modal_values: dict[str, str]
-    ) -> SlackBlock:
-        """Dump the values a user submitted into a fenced code block.
+    ) -> list[SlackBlock]:
+        """Dump the values a user submitted into fenced code blocks.
 
         These are the raw modal values -- what the user actually typed --
-        rather than the expanded cookiecutter variables, so the block pastes
+        rather than the expanded cookiecutter variables, so the blocks paste
         straight back into a second attempt.
+
+        A single Slack input holds up to 3000 characters, and JSON escapes
+        add more, so one long value can overflow a section block. The dump
+        is therefore split across code blocks, between lines where it can,
+        so that no block exceeds Slack's limit. Past
+        `SUBMITTED_VALUES_MAX_BLOCKS` blocks the rest of the dump is cut
+        off, with a note saying so, to keep the message small enough for
+        Slack to accept. This never raises, whatever the user submitted.
         """
-        values = (
-            "```\n"
-            + json.dumps(modal_values, indent=2, ensure_ascii=False)
-            + "\n```"
-        )
-        return SlackSectionBlock(text=SlackMrkdwnTextObject(text=values))
+        dump = json.dumps(modal_values, indent=2, ensure_ascii=False)
+        fence = "```"
+        max_length = SECTION_TEXT_MAX_LENGTH - len(f"{fence}\n\n{fence}")
+        pieces = _split_lines(dump, max_length)
+        blocks: list[SlackBlock] = [
+            SlackSectionBlock(
+                text=SlackMrkdwnTextObject(text=f"{fence}\n{piece}\n{fence}")
+            )
+            for piece in pieces[:SUBMITTED_VALUES_MAX_BLOCKS]
+        ]
+        if len(pieces) > SUBMITTED_VALUES_MAX_BLOCKS:
+            note = (
+                "_The values you submitted are too long to show in full, so "
+                "the rest of them are cut off here._"
+            )
+            blocks.append(
+                SlackSectionBlock(text=SlackMrkdwnTextObject(text=note))
+            )
+        return blocks
 
     async def _report_abandoned_creation(
         self,
@@ -496,7 +585,7 @@ class SlackViewService:
         error: Exception,
         metadata: TemplateVariablesModalMetadata,
         user_id: str,
-        user_message: tuple[str, list[SlackBlock]] | None = None,
+        user_message: UserMessageFormatter | None = None,
     ) -> None:
         """Record and report a creation attempt that was abandoned partway.
 
@@ -504,6 +593,11 @@ class SlackViewService:
         idempotent, so the only useful responses to a terminal failure are to
         tell the user their request is gone and to leave the operator a
         searchable marker.
+
+        The marker log and the operator alert come first, and the user's
+        message is only built after them, so nothing that goes wrong with
+        the user's message can cost the operator the record of a lost
+        request -- or of a repository it left behind.
 
         Parameters
         ----------
@@ -519,10 +613,10 @@ class SlackViewService:
         user_id
             The Slack ID of the user whose submission was lost.
         user_message
-            The text and blocks to show the user, for a failure that has a
-            more useful account than "something went wrong". Defaults to the
-            generic abandoned-creation message. The operator side of the
-            report is the same either way.
+            Builds the text and blocks to show the user, for a failure that
+            has a more useful account than "something went wrong". Defaults
+            to the generic abandoned-creation message. The operator side of
+            the report is the same either way.
         """
         # The traceback is deliberately left to the re-raise in the caller,
         # which FastStream logs; this event is the searchable marker that
@@ -545,10 +639,13 @@ class SlackViewService:
                     error=error, metadata=metadata, user_id=user_id
                 )
             )
-        text, blocks = user_message or self._format_failure_message(
-            error=error, metadata=metadata
+        await self._report_to_user(
+            message=user_message
+            or partial(
+                self._format_failure_message, error=error, metadata=metadata
+            ),
+            metadata=metadata,
         )
-        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
 
     def _error_log_context(self, error: Exception) -> dict[str, str | int]:
         """Describe the error that abandoned a creation for its marker log.
@@ -605,7 +702,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _format_template_render_error_message(
@@ -634,7 +731,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _format_template_annotation_error_message(
@@ -664,7 +761,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _format_docverse_not_configured_message(
@@ -745,7 +842,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _format_partial_creation_message(
@@ -786,7 +883,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _describe_created_resources(
@@ -869,10 +966,15 @@ class SlackViewService:
             docverse_slug=error.slug,
             docverse_project_deleted=error.deleted,
         )
-        text, blocks = self._format_docverse_slug_taken_message(
-            error=error, metadata=metadata, modal_values=modal_values
+        await self._report_to_user(
+            message=partial(
+                self._format_docverse_slug_taken_message,
+                error=error,
+                metadata=metadata,
+                modal_values=modal_values,
+            ),
+            metadata=metadata,
         )
-        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
 
     def _format_docverse_slug_taken_message(
         self,
@@ -909,7 +1011,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     async def _report_github_repo_name_taken(
@@ -948,6 +1050,26 @@ class SlackViewService:
             user=user_id,
             github_repo=f"{error.owner}/{error.name}",
         )
+        await self._report_to_user(
+            message=partial(
+                self._format_github_repo_name_taken_message,
+                error=error,
+                metadata=metadata,
+                modal_values=modal_values,
+            ),
+            metadata=metadata,
+        )
+
+    def _format_github_repo_name_taken_message(
+        self,
+        *,
+        error: GitHubRepoNameConflictError,
+        metadata: TemplateVariablesModalMetadata,
+        modal_values: dict[str, str],
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a repository name the user chose
+        that already exists on GitHub.
+        """
         noun = "file" if metadata.type == "file" else "project"
         text = (
             f"The repository name `{error.name}` already exists in the "
@@ -958,11 +1080,10 @@ class SlackViewService:
             "name.\n\nHere are the values you submitted, so you can paste "
             "them back in when you try again:"
         )
-        blocks: list[SlackBlock] = [
+        return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
-        await self._report_to_user(text=text, blocks=blocks, metadata=metadata)
 
     def _format_no_free_serial_number_message(
         self,
@@ -994,7 +1115,7 @@ class SlackViewService:
         )
         return text, [
             SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail)),
-            self._submitted_values_block(modal_values),
+            *self._submitted_values_blocks(modal_values),
         ]
 
     def _describe_skip_holder(self, skip: SkippedSerialNumber) -> str:
@@ -1116,15 +1237,106 @@ class SlackViewService:
     async def _report_to_user(
         self,
         *,
+        message: UserMessageFormatter,
+        metadata: TemplateVariablesModalMetadata,
+    ) -> None:
+        """Build and deliver a failure report to the user, without ever
+        raising.
+
+        Every failure path through this seam writes the trigger message
+        through here, exactly once, so the user is never shown two competing
+        accounts of what happened. Each calls it last, after its marker log
+        and any operator alert, and the message is built here rather than by
+        the caller, so that nothing that goes wrong with the user's message
+        can come before the operator's record of the failure.
+
+        A failure to build the message is logged as an error, and the user
+        gets a short fallback message instead (see `_build_user_message`).
+        Slack failures delivering it are handled by `_deliver_to_user`, and
+        anything else that goes wrong is logged as an error too. All of them
+        are swallowed, so that the caller re-raises the original error, or
+        returns, exactly as it would have.
+
+        Parameters
+        ----------
+        message
+            Builds the text and blocks of the message.
+        metadata
+            The modal's private metadata, carrying the template name and the
+            Slack message that triggered it.
+        """
+        try:
+            text, blocks = self._build_user_message(
+                message=message, metadata=metadata
+            )
+            await self._deliver_to_user(
+                text=text, blocks=blocks, metadata=metadata
+            )
+        except Exception:
+            self._logger.exception(
+                "slack_failure_report_error",
+                template=metadata.template_name,
+                template_type=metadata.type,
+                channel=metadata.trigger_channel_id,
+                message_ts=metadata.trigger_message_ts,
+            )
+
+    def _build_user_message(
+        self,
+        *,
+        message: UserMessageFormatter,
+        metadata: TemplateVariablesModalMetadata,
+    ) -> tuple[str, list[SlackBlock]]:
+        """Build a failure report for the user, falling back to a generic
+        one if that fails.
+
+        A message that can't be built is a bug, which is logged as an error
+        with its traceback. The user still hears that something went wrong,
+        rather than being left with "I'm creating your new project..."
+        """
+        try:
+            return message()
+        except Exception:
+            self._logger.exception(
+                "slack_failure_report_format_failed",
+                template=metadata.template_name,
+                template_type=metadata.type,
+                channel=metadata.trigger_channel_id,
+                message_ts=metadata.trigger_message_ts,
+            )
+            return self._format_fallback_message(metadata=metadata)
+
+    def _format_fallback_message(
+        self, *, metadata: TemplateVariablesModalMetadata
+    ) -> tuple[str, list[SlackBlock]]:
+        """Compose the Slack message for a failure whose own message could
+        not be built.
+
+        It stands in for the message of any failure path, including one that
+        left a repository behind, so it says nothing about what was or
+        wasn't created, and asks the user to check before trying again.
+        """
+        noun = "file" if metadata.type == "file" else "project"
+        text = (
+            f"Sorry, something went wrong creating your {noun} from the "
+            f"`{metadata.template_name}` template."
+        )
+        detail = (
+            f"{text}\n\nI couldn't put together the details of what went "
+            "wrong. Please ask in #dm-square before you try again."
+        )
+        return text, [
+            SlackSectionBlock(text=SlackMrkdwnTextObject(text=detail))
+        ]
+
+    async def _deliver_to_user(
+        self,
+        *,
         text: str,
         blocks: list[SlackBlock],
         metadata: TemplateVariablesModalMetadata,
     ) -> None:
-        """Deliver a failure report to the user, without ever raising.
-
-        Every failure path through this seam writes the trigger message
-        through here, exactly once, so the user is never shown two competing
-        accounts of what happened.
+        """Deliver a failure report to the user.
 
         The trigger message is updated in place when there is one. If that
         ``chat.update`` fails even after the client's retries — the exact
