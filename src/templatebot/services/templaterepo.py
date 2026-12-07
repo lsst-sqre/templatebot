@@ -8,6 +8,7 @@ from typing import TypeVar
 from structlog.stdlib import BoundLogger
 from templatekit.repo import BaseTemplate
 
+from templatebot.config import config
 from templatebot.constants import (
     SELECT_FILE_TEMPLATE_ACTION,
     SELECT_PROJECT_TEMPLATE_ACTION,
@@ -55,7 +56,7 @@ class TemplateRepoService:
         parent_ts: str | None,
     ) -> None:
         """Handle a file template selection."""
-        repo = self._repo_manager.get_repo(gitref="main")
+        repo = self._repo_manager.get_repo(gitref=config.template_repo_ref)
 
         option_groups = await self._generate_menu_options(
             repo.iter_file_templates
@@ -89,7 +90,7 @@ class TemplateRepoService:
         parent_ts: str | None,
     ) -> None:
         """Handle a project template selection."""
-        repo = self._repo_manager.get_repo(gitref="main")
+        repo = self._repo_manager.get_repo(gitref=config.template_repo_ref)
 
         option_groups = await self._generate_menu_options(
             repo.iter_project_templates

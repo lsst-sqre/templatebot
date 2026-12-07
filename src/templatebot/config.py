@@ -291,6 +291,18 @@ class Config(BaseSettings):
         description="URL of the template repository"
     )
 
+    template_repo_ref: str = Field(
+        "main",
+        title="Template repository Git ref",
+        description=(
+            "Git ref of the template repository that templatebot offers "
+            "templates from. It takes a branch or tag name, not a commit "
+            "SHA, since the repository is cloned with `git clone --branch`. "
+            "Set it to a branch to try template changes in a deployment "
+            "before they are merged to `main`."
+        ),
+    )
+
     template_cache_dir: Path = Field(
         description="Directory where template repositories are cloned.",
     )

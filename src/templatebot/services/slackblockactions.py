@@ -77,7 +77,7 @@ class SlackBlockActionsService:
             raise ValueError("No message in payload")
         original_message_ts = payload.message.ts
 
-        git_ref = "main"
+        git_ref = config.template_repo_ref
 
         template = self._repo_manager.get_repo(gitref=git_ref)[
             selected_option.value
@@ -124,7 +124,7 @@ class SlackBlockActionsService:
             raise ValueError("No message in payload")
         original_message_ts = payload.message.ts
 
-        git_ref = "main"
+        git_ref = config.template_repo_ref
 
         template = self._repo_manager.get_repo(gitref=git_ref)[
             selected_option.value

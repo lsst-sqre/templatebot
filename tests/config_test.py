@@ -41,3 +41,12 @@ def test_gafaelfawr_token_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     token = Config().gafaelfawr_token
     assert token is not None
     assert token.get_secret_value() == "gt-secret"
+
+
+def test_template_repo_ref_default() -> None:
+    assert Config().template_repo_ref == "main"
+
+
+def test_template_repo_ref_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEMPLATEBOT_TEMPLATE_REPO_REF", "tickets/DM-57374")
+    assert Config().template_repo_ref == "tickets/DM-57374"
