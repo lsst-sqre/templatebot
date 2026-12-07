@@ -22,6 +22,11 @@ __all__ = ["DocverseApiError", "DocverseClient", "DocverseNotDiscoveredError"]
 _ORGANIZATION_LISTING = TypeAdapter(list[OrganizationSummary])
 """Validator for Docverse's listing of the caller's organizations."""
 
+_PROJECT_LISTING = TypeAdapter(list[Project])
+"""Validator for one page of Docverse's listing of an organization's
+projects.
+"""
+
 
 class DocverseNotDiscoveredError(Exception):
     """Raised when service discovery has no Docverse API in this
@@ -271,6 +276,50 @@ class DocverseClient:
             raise
         return Project.model_validate(response.json())
 
+    async def list_projects(self, org: str) -> list[Project]:
+        """List every project in an organization, including soft-deleted
+        ones.
+
+        Docverse never reuses the slug of a soft-deleted project, so the
+        listing asks for soft-deleted projects too: every slug it returns is
+        taken. The listing is paginated with a cursor, and each page's
+        ``Link`` header names the next page until the last, so the pages
+        are read in turn until the listing is exhausted. Each page is a GET
+        request of its own, retried on transient failures.
+
+        Parameters
+        ----------
+        org
+            The slug of the organization.
+
+        Returns
+        -------
+        list of docverse.models.Project
+            Every project in the organization, in the order Docverse lists
+            them. A soft-deleted project's ``date_deleted`` is set.
+
+        Raises
+        ------
+        DocverseApiError
+            Raised if Docverse rejects the request for any page, or if one
+            still fails with a server error after the retries are exhausted.
+        DocverseNotDiscoveredError
+            Raised if service discovery has no Docverse API.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        rubin.repertoire.RepertoireError
+            Raised if service discovery could not be consulted.
+        """
+        url = f"{await self.get_api_url()}/orgs/{org}/projects"
+        response = await self._get(url, params={"include_deleted": "true"})
+        projects = _PROJECT_LISTING.validate_python(response.json())
+        # The next page's URL carries the cursor and the original query.
+        while (next_url := _next_page_url(response)) is not None:
+            response = await self._get(next_url)
+            projects.extend(_PROJECT_LISTING.validate_python(response.json()))
+        return projects
+
     async def create_project(
         self, *, org: str, project: ProjectCreate
     ) -> Project:
@@ -367,3 +416,23 @@ class DocverseClient:
     def _auth_headers(self) -> dict[str, str]:
         """The headers that authenticate a request to Docverse."""
         return {"Authorization": f"Bearer {self._token.get_secret_value()}"}
+
+
+def _next_page_url(response: Response) -> str | None:
+    """Return the URL of the next page of a paginated Docverse listing.
+
+    Parameters
+    ----------
+    response
+        A page of the listing.
+
+    Returns
+    -------
+    str or None
+        The absolute URL in the page's ``Link rel="next"`` header, or `None`
+        if the page is the last one.
+    """
+    next_url = response.links.get("next", {}).get("url")
+    if next_url is None:
+        return None
+    return str(response.url.join(next_url))

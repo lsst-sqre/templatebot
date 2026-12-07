@@ -77,7 +77,8 @@ MAX_SERIAL_ATTEMPTS = 3
 """The most serial numbers one creation of an auto-numbered template tries.
 
 Each attempt that finds its number taken rules it out and moves on to the
-next free number.
+next free number. Numbers whose slugs the docs platform's listing shows as
+taken are ruled out before the first attempt, so they use up none.
 """
 
 
@@ -88,8 +89,9 @@ class SerialNumberSkipReason(StrEnum):
     """GitHub refused the repository because its name already existed."""
 
     docverse_slug_taken = "docverse_slug_taken"
-    """The repository name, which is also the Docverse project's slug, is
-    already taken in the template's Docverse organization.
+    """The repository name, which is also the Docverse project's slug, was
+    taken in the template's Docverse organization after the creation listed
+    the organization's projects.
     """
 
 
@@ -143,11 +145,13 @@ class NoFreeSerialNumberError(Exception):
     """Raised when every serial number tried for an auto-numbered repository
     turned out to be taken.
 
-    Each attempt assigned the lowest number not yet ruled out. Either its
-    slug was already taken in the template's Docverse organization, or GitHub
-    refused to create the repository because its name already existed.
-    Neither creates anything, so nothing exists when this is raised. The
-    last error that ruled a number out is chained as this error's cause.
+    Each attempt assigned the lowest number not yet ruled out, which
+    excludes the numbers whose slugs the template's Docverse organization
+    listed as taken before the first attempt. Either its slug was taken in
+    that organization since the listing, or GitHub refused to create the
+    repository because its name already existed. Neither creates anything,
+    so nothing exists when this is raised. The last error that ruled a
+    number out is chained as this error's cause.
 
     Parameters
     ----------
@@ -205,6 +209,28 @@ def _format_serial_number(number: int) -> str:
 def _serial_repo_name(series: str, serial_number: str) -> str:
     """Name the repository of a numbered document, such as ``sqr-001``."""
     return f"{series.lower()}-{serial_number}"
+
+
+def _parse_serial_number(series: str, name: str) -> int | None:
+    """Parse the serial number from the name of a numbered document's
+    repository, which is also its documentation project's slug.
+
+    Parameters
+    ----------
+    series
+        The document series, such as ``SQR``, in any case.
+    name
+        A repository name or slug, such as ``sqr-001``, in any case.
+
+    Returns
+    -------
+    int or None
+        The serial number, or `None` if the name is not that of a numbered
+        document in the series.
+    """
+    pattern = rf"{re.escape(series.lower())}-(?P<number>\d+)"
+    match = re.fullmatch(pattern, name.lower())
+    return int(match["number"]) if match else None
 
 
 def _is_auto_numbered(template: ProjectTemplate) -> bool:
@@ -545,13 +571,17 @@ class TemplateService:
         pushed once the repository exists.
 
         For a template whose repository names templatebot assigns itself as
-        serial numbers (``technote_*``), a number is ruled out if another
+        serial numbers (``technote_*``), the numbers whose slugs are taken
+        in the template's Docverse organization, by live or soft-deleted
+        projects, are ruled out from one listing of its projects before the
+        first number is assigned. A number is also ruled out if another
         creation took it between the GitHub repository listing and the
-        repository creation, or if its slug is already taken in the
-        template's Docverse organization. The creation then goes on with the
-        next free number and a render of its own, for up to
-        `MAX_SERIAL_ATTEMPTS` numbers in all. Operators get an informational
-        alert for each number skipped because of its Docverse slug.
+        repository creation, or if its slug was taken in Docverse since the
+        Docverse listing. The creation then goes on with the next free
+        number and a render of its own, for up to `MAX_SERIAL_ATTEMPTS`
+        numbers in all. Operators get an informational alert for each
+        number skipped because its Docverse slug was taken since the
+        listing.
 
         Parameters
         ----------
@@ -577,7 +607,8 @@ class TemplateService:
         NoFreeSerialNumberError
             Raised if, for an auto-numbered template, every serial number
             tried was taken, either as a GitHub repository name or as a
-            Docverse slug. Nothing has been created when this is raised.
+            Docverse slug taken since the listing. Nothing has been created
+            when this is raised.
         templatebot.storage.githubrepo.GitHubRepoNameConflictError
             Raised if GitHub refuses the repository of a template whose
             repository name the user chose, because that name already
@@ -602,6 +633,12 @@ class TemplateService:
             chose is already taken in the template's Docverse organization,
             even by a soft-deleted project. Nothing has been created when
             this is raised.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails in preflight any other way, such as a
+            server error that outlasts the retries while it checks the
+            organization or a slug, or lists the organization's projects for
+            an auto-numbered template. Nothing has been created when this is
+            raised.
         templatebot.services.creationprogress.ProjectCreationError
             Raised if any step fails once the GitHub repository exists:
             documentation registration (Gafaelfawr, Docverse or LTD Keeper),
@@ -851,14 +888,21 @@ class TemplateService:
         """Create the repository of an auto-numbered template, moving on to
         the next serial number when the assigned one is taken.
 
-        Each attempt, up to `MAX_SERIAL_ATTEMPTS`, assigns the lowest serial
-        number that is free in the GitHub repository listing and has not
-        been ruled out, renders the template with it, runs the preflight
+        Before the first attempt, the numbers of the series whose slugs are
+        already taken on the docs platform (for Docverse, by any project in
+        the organization, live or soft-deleted) are ruled out, from a single
+        listing. They use up no attempt, get no render and send no operator
+        alert.
+
+        Each attempt, up to `MAX_SERIAL_ATTEMPTS`, then assigns the lowest
+        serial number that is free in the GitHub repository listing and has
+        not been ruled out, renders the template with it, runs the preflight
         checks that depend on the repository name and creates the
         repository. The number is ruled out, and the next attempt runs, if
-        its slug is already taken in the template's Docverse organization or
-        if GitHub refuses the repository because another creation took its
-        name since the listing. Nothing is created by a skipped attempt.
+        its slug was taken in the template's Docverse organization since the
+        docs platform's listing or if GitHub refuses the repository because
+        another creation took its name since the GitHub listing. Nothing is
+        created by a skipped attempt.
 
         Parameters
         ----------
@@ -877,12 +921,19 @@ class TemplateService:
         TemplateRenderError
             Raised if the template fails to render. Nothing has been created
             when this is raised.
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails to list the organization's projects.
+            Nothing has been created when this is raised.
         """
+        taken = await self._list_docs_taken_serial_numbers(
+            series=template_values["series"], docs_registrar=docs_registrar
+        )
         skipped: list[SkippedSerialNumber] = []
         rendered: RenderedProject | None = None
         for attempt in range(1, MAX_SERIAL_ATTEMPTS + 1):
             number = await self._assign_technote_repo_serial(
-                template_values, exclude={skip.number for skip in skipped}
+                template_values,
+                exclude=taken | {skip.number for skip in skipped},
             )
             repository = self._name_repository(
                 template=template, template_values=template_values
@@ -931,6 +982,54 @@ class TemplateService:
             skipped=skipped,
         ) from skipped[-1].error
 
+    async def _list_docs_taken_serial_numbers(
+        self, *, series: str, docs_registrar: DocsRegistrar | None
+    ) -> frozenset[int]:
+        """List the serial numbers of a series whose slugs are already taken
+        on the template's docs platform.
+
+        Each such number is ruled out before the first number is assigned,
+        so it uses up no attempt, gets no render and sends no operator
+        alert. They are logged together in one event.
+
+        Parameters
+        ----------
+        series
+            The document series, such as ``SQR``.
+        docs_registrar
+            The template's documentation registration, if any.
+
+        Returns
+        -------
+        frozenset of int
+            The serial numbers whose slugs are taken.
+
+        Raises
+        ------
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails to list the organization's projects.
+            Nothing has been created when this is raised.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted. Nothing has been created when this is raised.
+        """
+        if docs_registrar is None:
+            return frozenset()
+        slugs = await docs_registrar.list_taken_slugs()
+        numbers = frozenset(
+            number
+            for slug in slugs
+            if (number := _parse_serial_number(series, slug)) is not None
+        )
+        if numbers:
+            self._logger.info(
+                "serial_numbers_excluded",
+                **docs_registrar.log_context,
+                series=series,
+                excluded_numbers=sorted(numbers),
+            )
+        return numbers
+
     async def _report_skipped_serial_number(
         self,
         skip: SkippedSerialNumber,
@@ -945,9 +1044,11 @@ class TemplateService:
         and alert operators if they may want to act on it.
 
         A GitHub name conflict is an ordinary race between two creations, so
-        it is only logged. A taken Docverse slug is logged as a warning and,
-        if operator alerting is configured, gets an informational alert:
-        operators may want to clear the slug so the number can be used.
+        it is only logged. A Docverse slug taken since the creation listed
+        the organization's projects is logged as a warning and, if operator
+        alerting is configured, gets an informational alert: for a live
+        project, operators may want to clear the slug so the number can be
+        used.
 
         Parameters
         ----------
@@ -1003,14 +1104,28 @@ class TemplateService:
         channel_id: str | None,
     ) -> SlackMessage:
         """Compose the informational operator alert for a serial number
-        skipped because its Docverse slug is taken.
+        skipped because its Docverse slug was taken after the creation
+        listed the organization's projects.
 
         Like the alert for an unknown author ID, this carries no exception:
-        nothing failed, and the creation moves on to the next number. It
-        exists so operators can clear the slug in Docverse if they want the
-        number to be usable.
+        nothing failed, and the creation moves on to the next number. For a
+        live project's slug, it suggests operators clear the slug in
+        Docverse if they want the number to be usable. Docverse never
+        releases a soft-deleted project's slug, so for one it says the
+        number can't be used instead.
         """
-        holder = "a soft-deleted project" if error.deleted else "a project"
+        if error.deleted:
+            holder = "a soft-deleted project"
+            advice = (
+                "Docverse never releases the slug of a soft-deleted project, "
+                "so the number can't be used."
+            )
+        else:
+            holder = "a project"
+            advice = (
+                "Operators may want to clear the slug in Docverse so the "
+                "number can be used."
+            )
         return SlackMessage(
             message=(
                 f"Templatebot skipped serial number {serial_number} for a "
@@ -1018,8 +1133,7 @@ class TemplateService:
                 f"{channel_id or 'unknown'}, because {holder} in the "
                 f"`{error.org}` Docverse organization already has the slug "
                 f"`{error.slug}`. The number was ruled out for this "
-                "creation. Operators may want to clear the slug in Docverse "
-                "so the number can be used."
+                f"creation. {advice}"
             ),
             fields=[
                 *request_alert_fields(
@@ -1440,8 +1554,6 @@ class TemplateService:
         org_name = template_values["github_org"]
         series = template_values["series"].lower()
 
-        series_pattern = re.compile(r"^" + series + r"-(?P<number>\d+)$")
-
         # Get repository names from GitHub for this org
         f = self._github_client_factory
         ghclient = await f.create_installation_client_for_org(org_name)
@@ -1450,11 +1562,9 @@ class TemplateService:
         )
         series_numbers = []
         async for repo_info in repo_iter:
-            name = repo_info["name"].lower()
-            m = series_pattern.match(name)
-            if m is None:
-                continue
-            series_numbers.append(int(m.group("number")))
+            number = _parse_serial_number(series, repo_info["name"])
+            if number is not None:
+                series_numbers.append(number)
 
         self._logger.debug(
             "Collected existing numbers for series, series_numbers",

@@ -449,6 +449,94 @@ async def test_get_project_raises_other_errors(
     assert exc_info.value.error_type == "permission_denied"
 
 
+def listed_project(slug: str, *, deleted: bool = False) -> dict[str, Any]:
+    """Build an entry of the ``rubin`` organization's project listing."""
+    return project_json(
+        org="rubin",
+        slug=slug,
+        title=f"Document {slug}",
+        owner="lsst-sqre-testing",
+        published_url=None if deleted else f"https://{slug}.lsst.io/",
+        deleted=deleted,
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_projects_includes_soft_deleted_projects(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """An organization's projects are listed with the soft-deleted ones,
+    whose slugs Docverse never releases, each carrying its deletion date.
+    """
+    mock_discovery(respx_mock)
+    route = respx_mock.get(PROJECTS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                listed_project("testn-001"),
+                listed_project("testn-002", deleted=True),
+            ],
+        )
+    )
+
+    projects = await client.list_projects("rubin")
+
+    assert route.call_count == 1
+    request = route.calls[0].request
+    assert request.headers["Authorization"] == "Bearer gt-token"
+    assert request.url.params["include_deleted"] == "true"
+    assert [
+        (project.slug, project.date_deleted is not None)
+        for project in projects
+    ] == [("testn-001", False), ("testn-002", True)]
+
+
+@pytest.mark.asyncio
+async def test_list_projects_follows_every_page(
+    respx_mock: respx.MockRouter, client: DocverseClient
+) -> None:
+    """A listing spread over several pages is read to its last page, by
+    following each page's ``Link rel="next"`` URL.
+    """
+    mock_discovery(respx_mock)
+    pages = {
+        None: (["testn-001", "testn-002"], "page2"),
+        "page2": (["testn-003", "testn-004"], "page3"),
+        "page3": (["testn-005"], None),
+    }
+
+    def list_page(request: httpx.Request) -> httpx.Response:
+        slugs, next_cursor = pages[request.url.params.get("cursor")]
+        headers = {}
+        if next_cursor is not None:
+            next_url = request.url.copy_merge_params({"cursor": next_cursor})
+            headers["Link"] = f'<{next_url}>; rel="next"'
+        return httpx.Response(
+            200,
+            headers=headers,
+            json=[listed_project(slug) for slug in slugs],
+        )
+
+    route = respx_mock.get(PROJECTS_URL).mock(side_effect=list_page)
+
+    projects = await client.list_projects("rubin")
+
+    assert [project.slug for project in projects] == [
+        "testn-001",
+        "testn-002",
+        "testn-003",
+        "testn-004",
+        "testn-005",
+    ]
+    assert route.call_count == 3
+    assert {call.request.headers["Authorization"] for call in route.calls} == {
+        "Bearer gt-token"
+    }
+    assert {
+        call.request.url.params["include_deleted"] for call in route.calls
+    } == {"true"}
+
+
 @dataclass(frozen=True)
 class GetCase:
     """A Docverse GET request and the response that answers it."""
@@ -492,6 +580,14 @@ GET_CASES = [
             ),
         ),
         id="project",
+    ),
+    pytest.param(
+        GetCase(
+            url=PROJECTS_URL,
+            response=httpx.Response(200, json=[]),
+            call=lambda client: client.list_projects("rubin"),
+        ),
+        id="projects",
     ),
 ]
 

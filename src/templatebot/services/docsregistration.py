@@ -268,8 +268,10 @@ class DocsRegistrar(ABC):
 
     Project creation picks one implementation from the template's resolved
     documentation settings. Before anything is created, it calls `preflight`
-    once and `preflight_project` for each repository name it tries. It calls
-    `register` once the GitHub repository exists.
+    once and `preflight_project` for each repository name it tries. For a
+    template whose repository names templatebot assigns itself, it also
+    calls `list_taken_slugs` once, before it assigns the first name. It
+    calls `register` once the GitHub repository exists.
     """
 
     platform: ClassVar[str]
@@ -303,6 +305,21 @@ class DocsRegistrar(ABC):
 
         These checks don't depend on the project, so a creation runs them
         once, however many repository names it tries.
+        """
+
+    @abstractmethod
+    async def list_taken_slugs(self) -> frozenset[str]:
+        """List the project slugs already taken on the docs platform.
+
+        A creation that assigns repository names itself rules out every
+        name whose slug is taken before it assigns the first one, so it
+        doesn't spend an attempt on each. `preflight_project` still checks
+        the slug of each name tried, for one taken since this listing.
+
+        Returns
+        -------
+        frozenset of str
+            The slugs that a new project can't have.
         """
 
     @abstractmethod
@@ -389,6 +406,11 @@ class LtdDocsRegistrar(DocsRegistrar):
     async def preflight(self) -> None:
         # LTD Keeper has nothing to check before the repository exists.
         return
+
+    async def list_taken_slugs(self) -> frozenset[str]:
+        # LTD Keeper rules out no slugs before the repository exists, so
+        # there is nothing to ask it.
+        return frozenset()
 
     async def preflight_project(self, project: DocsProject) -> None:
         # LTD Keeper has nothing to check before the repository exists.
@@ -508,11 +530,35 @@ class DocverseDocsRegistrar(DocsRegistrar):
         await self._check_organization()
         await self._check_admin_role()
 
+    async def list_taken_slugs(self) -> frozenset[str]:
+        """List the slugs of every project in the annotated Docverse
+        organization, live or soft-deleted.
+
+        A soft-deleted project's slug counts as taken, because Docverse
+        never reuses it.
+
+        Raises
+        ------
+        templatebot.storage.docverseclient.DocverseApiError
+            Raised if Docverse fails to list the projects, such as a server
+            error that outlasts the retries.
+        httpx.TransportError
+            Raised if Docverse could not be reached after the retries are
+            exhausted.
+        """
+        projects = await self._docverse_client.list_projects(
+            self._settings.org
+        )
+        return frozenset(project.slug for project in projects)
+
     async def preflight_project(self, project: DocsProject) -> None:
         """Check that the project can be created in the annotated Docverse
         organization.
 
         The project must be valid for Docverse, and its slug must be free.
+        For an auto-numbered template, whose numbers with taken slugs were
+        ruled out from `list_taken_slugs`, the slug check catches a slug
+        taken since that listing.
 
         Raises
         ------
