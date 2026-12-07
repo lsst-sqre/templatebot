@@ -1,0 +1,35 @@
+{
+  "series": [
+    "RDO",
+    "LSE",
+    "LDM",
+    "EXAMPLE"
+  ],
+  "serial_number": "",
+  "handle": "{{cookiecutter.series}}-{{cookiecutter.serial_number}}",
+  "github_org": [
+    "lsst"
+  ],
+  "lsstdoc_org": [
+    "OPS",
+    "RDO",
+    "DM",
+    "DP",
+    "PF",
+    "PMO",
+    "PST",
+    "SE",
+    "TS"
+  ],
+  "title": "Document Title",
+  "first_author_given": "",
+  "first_author_family": "",
+  "author_id": "ID from lsst-texmf/etc/authordb.yaml",
+  "date": "{%- now 'utc', '%Y-%m-%d' -%}",
+  "_copy_without_render": [
+    "*.bib"
+  ],
+  "_extensions": [
+    "jinja2_time.TimeExtension"
+  ]
+}

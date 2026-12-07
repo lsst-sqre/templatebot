@@ -282,28 +282,26 @@ class TemplateService:
             # Preprocessing steps for change control documents hosted in
             # docushare. These have manually-assigned serial numbers.
             #
-            # In the latex_lsstdoc template, the series and serial_number are
-            # determined from the handle, which the author enters.
-            # This logic attempts to match this metadata
-            # and extract it, if necessary and possible.
-            handle = template_values["handle"]
-            handle_match = re.match(
-                r"(?P<series>[A-Z]+)-(?P<serial_number>[0-9]+)", handle
-            )
-            if handle_match is None:
-                # If the handle does not match the expected pattern, then
-                # we cannot determine the series and serial number.
+            # The latex_lsstdoc dialog has no handle field. Its "Document
+            # series" preset menu sets the series, and the author enters the
+            # serial number on its own. The template derives the handle from
+            # those two values when it is rendered.
+            series = template_values["series"]
+            serial_number = template_values["serial_number"].strip()
+            if re.fullmatch(r"[0-9]+", serial_number) is None:
+                # The serial number becomes part of the repository name and
+                # the documentation slug, so it must be only the number.
                 # TODO(jonathansick): send a Slack message to the user
                 raise ValueError(
-                    f"Cannot determine series and serial number from handle: "
-                    f"{handle}"
+                    f"The serial number of a {series} document must be a "
+                    f"number, such as 151 for LDM-151: "
+                    f"{template_values['serial_number']!r}"
                 )
             # TODO(jonathansick): Verify the document handle is not for a
-            # technote or for a document that already exists.
-            template_values["series"] = handle_match["series"]
-            template_values["serial_number"] = handle_match["serial_number"]
+            # document that already exists.
+            template_values["serial_number"] = serial_number
             github_owner = template_values["github_org"]
-            github_name = handle.lower()
+            github_name = f"{series.lower()}-{serial_number}"
             github_homepage_url = f"https://{github_name}.lsst.io/"
             github_description = template_values["title"]
 
