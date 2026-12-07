@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
-from collections.abc import AsyncIterator, Sequence
+import threading
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -196,7 +198,8 @@ class FakeGitHubClient:
     ``POST /orgs/{org}/repos`` behind `GitHubRepo.create_repo`, the
     ``PATCH /repos/{owner}/{repo}`` behind `GitHubRepo.update_homepage`, and
     the paginated ``GET /orgs/{org}/repos`` listing that
-    ``TemplateService._assign_technote_repo_serial`` walks.
+    ``TemplateService._list_github_serial_numbers`` walks. Each walk of the
+    listing is counted in ``listings``.
 
     A name in ``taken`` is one another creation took after the listing:
     it is not listed, but GitHub refuses to create a repository with it,
@@ -215,6 +218,7 @@ class FakeGitHubClient:
         self.refused: list[str] = []
         self.patched: list[dict[str, Any]] = []
         self.steps: list[str] = []
+        self.listings = 0
 
     async def post(
         self, url: str, *, url_vars: dict[str, str], data: dict[str, Any]
@@ -247,6 +251,7 @@ class FakeGitHubClient:
     async def getiter(
         self, url: str, *, url_vars: dict[str, str]
     ) -> AsyncIterator[dict[str, Any]]:
+        self.listings += 1
         if self.getiter_error is not None:
             raise self.getiter_error
         for name in self.repos:
@@ -270,16 +275,20 @@ class FakeGitClone:
 
     An instance stands in for the `~templatebot.storage.gitclone.GitClone`
     class itself, since the service only ever reaches it through
-    ``GitClone.init_repo``.
+    ``GitClone.init_repo``. With a ``probe``, each git operation checks
+    that the event loop is free. Each push calls ``on_push``, if set, before
+    it is recorded.
     """
 
     def __init__(self) -> None:
         self.push_error: Exception | None = None
+        self.probe: EventLoopProbe | None = None
+        self.on_push: Callable[[], None] | None = None
         self.paths: list[Path] = []
         self.commits: list[str] = []
         self.pushes: list[str] = []
         self.steps: list[str] = []
-        self.repo = FakeGitPythonRepo()
+        self.repo = FakeGitPythonRepo(on_call=self._check_event_loop)
 
     def init_repo(
         self,
@@ -288,40 +297,81 @@ class FakeGitClone:
         github_client: Any,
         default_branch: str = "main",
     ) -> Self:
+        self._check_event_loop()
         self.paths.append(path)
         return self
 
     def commit(self, message: str) -> None:
+        self._check_event_loop()
         self.commits.append(message)
 
     def push(self, *, remote_url: str, branch: str = "main") -> None:
+        self._check_event_loop()
+        if self.on_push is not None:
+            self.on_push()
         if self.push_error is not None:
             raise self.push_error
         self.pushes.append(remote_url)
         self.steps.append("push")
 
+    def _check_event_loop(self) -> None:
+        if self.probe is not None:
+            self.probe.check()
+
 
 class FakeGitPythonRepo:
     """Stand in for the GitPython ``Repo`` behind `FakeGitClone.repo`,
     recording the submodules added to it.
+
+    Parameters
+    ----------
+    on_call
+        Called on every operation, before it is recorded.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_call: Callable[[], None]) -> None:
+        self._on_call = on_call
         self.submodules: list[dict[str, str]] = []
 
     def create_submodule(self, **kwargs: str) -> None:
+        self._on_call()
         self.submodules.append(kwargs)
+
+
+class EventLoopProbe:
+    """Tell whether the event loop stays free while blocking work runs.
+
+    Blocking work calls `check` from whatever thread runs it. That asks the
+    event loop to run a callback, and waits for it. In a worker thread the
+    loop runs the callback straight away. On the event loop's own thread it
+    can't until the work returns, so the wait times out.
+
+    Create the probe inside the test's event loop.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.results: list[bool] = []
+        """Whether the event loop ran the callback, for each check."""
+
+    def check(self) -> None:
+        """Check, from blocking work, that the event loop is still free."""
+        ran = threading.Event()
+        self._loop.call_soon_threadsafe(ran.set)
+        self.results.append(ran.wait(timeout=5))
 
 
 class FakeRenderer:
     """Stand in for cookiecutter with an empty project directory.
 
     Every render is recorded, so a test can count them and match the
-    directory that was pushed to the render that produced it.
+    directory that was pushed to the render that produced it. With a
+    ``probe``, each render checks that the event loop is free.
     """
 
     def __init__(self) -> None:
         self.error: Exception | None = None
+        self.probe: EventLoopProbe | None = None
         self.calls: list[dict[str, Any]] = []
         self.project_dirs: list[Path] = []
 
@@ -335,6 +385,8 @@ class FakeRenderer:
         self.calls.append(
             {"template": template, "template_values": dict(template_values)}
         )
+        if self.probe is not None:
+            self.probe.check()
         if self.error is not None:
             raise self.error
         project_dir = tmp_dir / "project"
@@ -1391,7 +1443,7 @@ async def test_changed_template_values_force_a_rerender(
     }
     async with httpx.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
-        rendered = service._render_project(
+        rendered = await service._render_project(
             template=template,
             template_values=template_values,
             git_ref=GIT_REF,
@@ -1401,7 +1453,7 @@ async def test_changed_template_values_force_a_rerender(
         # Mutating the dictionary in place, as a name retry would, must not
         # leak into the values kept with the earlier render.
         template_values["name"] = "testapp2"
-        current = service._rerender_if_stale(
+        current = await service._rerender_if_stale(
             rendered,
             template=template,
             template_values=template_values,
@@ -1435,13 +1487,13 @@ async def test_unchanged_template_values_reuse_the_render(
     }
     async with httpx.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
-        rendered = service._render_project(
+        rendered = await service._render_project(
             template=template,
             template_values=template_values,
             git_ref=GIT_REF,
             work_dir=tmp_path,
         )
-        current = service._rerender_if_stale(
+        current = await service._rerender_if_stale(
             rendered,
             template=template,
             template_values=dict(template_values),
@@ -1451,6 +1503,58 @@ async def test_unchanged_template_values_reuse_the_render(
 
     assert current is rendered
     assert len(renderer.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_render_leaves_the_event_loop_free(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    renderer: FakeRenderer,
+) -> None:
+    """Cookiecutter renders in a worker thread, so while a render is in
+    progress the event loop goes on running other work, such as other
+    handlers and the Kafka consumer's heartbeats.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    probe = EventLoopProbe()
+    renderer.probe = probe
+
+    await create_project(github_client=github_client, modal_values=None)
+
+    assert probe.results == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep")
+async def test_render_failure_in_the_worker_thread_creates_nothing(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+    renderer: FakeRenderer,
+) -> None:
+    """A render that fails in its worker thread is still reported as a
+    `TemplateRenderError` chaining cookiecutter's error, while nothing
+    exists yet.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    probe = EventLoopProbe()
+    renderer.probe = probe
+    renderer.error = FailedHookException("Hook script failed")
+
+    with pytest.raises(TemplateRenderError) as exc_info:
+        await create_project(github_client=github_client, modal_values=None)
+
+    assert probe.results == [True]
+    assert exc_info.value.template_name == "safir_fastapi_app"
+    assert exc_info.value.__cause__ is renderer.error
+    assert "FailedHookException: Hook script failed" in str(exc_info.value)
+    assert github_client.created == []
+    assert git_clone.pushes == []
 
 
 @pytest.mark.asyncio
@@ -1486,8 +1590,11 @@ async def test_serial_assignment_skips_excluded_numbers(
 
     async with httpx.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
-        number = await service._assign_technote_repo_serial(
-            template_values, exclude=exclude
+        series_numbers = await service._list_github_serial_numbers(
+            github_org="lsst-sqre-testing", series="TESTN"
+        )
+        number = service._assign_technote_repo_serial(
+            template_values, series_numbers=series_numbers, exclude=exclude
         )
 
     assert number == expected
@@ -1517,7 +1624,12 @@ async def test_serial_assignment_matches_the_series_literally(
 
     async with httpx.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
-        number = await service._assign_technote_repo_serial(template_values)
+        series_numbers = await service._list_github_serial_numbers(
+            github_org="lsst-sqre-testing", series=series
+        )
+        number = service._assign_technote_repo_serial(
+            template_values, series_numbers=series_numbers
+        )
 
     assert number == 1
     assert template_values["serial_number"] == "001"
@@ -1568,6 +1680,79 @@ async def test_latex_template_gets_the_texmf_submodule_after_first_push(
     assert [module["url"] for module in git_clone.repo.submodules] == [
         "https://github.com/lsst/lsst-texmf.git"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_commit_and_push_leave_the_event_loop_free(
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """Git runs in a worker thread, so while the rendered project is
+    committed and pushed, including a LaTeX template's lsst-texmf submodule,
+    the event loop goes on running other work.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug="testn-001")
+    probe = EventLoopProbe()
+    git_clone.probe = probe
+
+    await create_project(
+        template=copy_template(tmp_path, "technote_latex"),
+        github_client=github_client,
+        modal_values=TECHNOTE_MODAL_VALUES,
+    )
+
+    # Initialize, commit and push the render, then add the submodule,
+    # commit and push it.
+    assert git_clone.commits == ["Initial commit", "Add lsst-texmf submodule"]
+    assert probe.results == [True] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+async def test_cancelled_creation_waits_for_the_push_in_progress(
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+    git_clone: FakeGitClone,
+) -> None:
+    """A worker thread can't be stopped. A creation cancelled while it
+    pushes, as when templatebot shuts down, waits for the push to finish
+    before the cancellation goes on, so the rendered project isn't removed
+    from under the push.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    push_started = threading.Event()
+    finish_push = threading.Event()
+    tree_existed: list[bool] = []
+
+    def block_push() -> None:
+        push_started.set()
+        finish_push.wait(timeout=5)
+        tree_existed.append(git_clone.paths[-1].exists())
+
+    git_clone.on_push = block_push
+
+    creation = asyncio.create_task(
+        create_project(github_client=github_client, modal_values=None)
+    )
+    try:
+        assert await asyncio.to_thread(push_started.wait, 5)
+        creation.cancel()
+        done, _ = await asyncio.wait({creation}, timeout=0.1)
+        assert not done
+    finally:
+        finish_push.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await creation
+    assert tree_existed == [True]
 
 
 @pytest.mark.asyncio
@@ -3024,6 +3209,46 @@ async def test_technote_creation_gives_up_after_the_attempt_limit(
     assert len(renderer.calls) == MAX_SERIAL_ATTEMPTS
     assert ltd_route.call_count == 0
     assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    ("taken", "created"),
+    [
+        pytest.param({"testn-002"}, "testn-003", id="two-attempts"),
+        pytest.param(
+            {"testn-002", "testn-003"}, "testn-004", id="three-attempts"
+        ),
+    ],
+)
+async def test_github_listing_is_requested_once_per_creation(
+    taken: set[str],
+    created: str,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """The GitHub organization's repositories are listed once per creation.
+    A number GitHub refuses because another creation took its name is ruled
+    out, so later attempts reuse the numbers the listing found rather than
+    listing the repositories again.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug=created)
+    github_client.repos = ["testn-001"]
+    github_client.taken = taken
+
+    await create_project(
+        template="technote_rst",
+        github_client=github_client,
+        modal_values=TECHNOTE_MODAL_VALUES,
+    )
+
+    assert github_client.listings == 1
+    assert github_client.refused == sorted(taken)
+    assert [repo["name"] for repo in github_client.created] == [created]
 
 
 @pytest.mark.asyncio

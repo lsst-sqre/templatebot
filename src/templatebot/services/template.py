@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -231,6 +232,29 @@ def _parse_serial_number(series: str, name: str) -> int | None:
     pattern = rf"{re.escape(series.lower())}-(?P<number>\d+)"
     match = re.fullmatch(pattern, name.lower())
     return int(match["number"]) if match else None
+
+
+async def _run_in_thread[**P, R](
+    func: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+) -> R:
+    """Run blocking work in a worker thread, keeping the event loop free.
+
+    Rendering and git block, and on the event loop they would stall every
+    other handler and the Kafka consumer's heartbeats.
+
+    A thread can't be stopped, so if the caller is cancelled, the
+    cancellation waits for the work to finish before it goes on. Otherwise
+    the caller would remove the directory the work is still rendering into
+    or pushing from. The work's own outcome is then dropped.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        # The shield keeps a cancellation of the caller from cancelling
+        # the work, which would only stop waiting for the thread.
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait({work})
+        raise
 
 
 def _is_auto_numbered(template: ProjectTemplate) -> bool:
@@ -756,14 +780,17 @@ class TemplateService:
                 # the repository that was created. Nothing changes them
                 # after the repository is created, but if anything ever
                 # does, this renders the template again first.
-                rendered = self._rerender_if_stale(
+                rendered = await self._rerender_if_stale(
                     created.rendered,
                     template=template,
                     template_values=template_values,
                     git_ref=git_ref,
                     work_dir=work_dir,
                 )
-                self._push_project(
+                # GitPython runs git synchronously, so the commits and
+                # pushes run in a worker thread.
+                await _run_in_thread(
+                    self._push_project,
                     rendered=rendered,
                     template=template,
                     github_client=created.github_client,
@@ -861,7 +888,7 @@ class TemplateService:
         repository = self._name_repository(
             template=template, template_values=template_values
         )
-        rendered = self._render_project(
+        rendered = await self._render_project(
             template=template,
             template_values=template_values,
             git_ref=git_ref,
@@ -892,10 +919,10 @@ class TemplateService:
         already taken on the docs platform (for Docverse, by any project in
         the organization, live or soft-deleted) are ruled out, from a single
         listing. They use up no attempt, get no render and send no operator
-        alert.
+        alert. The GitHub organization's repositories are listed once too.
 
         Each attempt, up to `MAX_SERIAL_ATTEMPTS`, then assigns the lowest
-        serial number that is free in the GitHub repository listing and has
+        serial number that is free in that GitHub repository listing and has
         not been ruled out, renders the template with it, runs the preflight
         checks that depend on the repository name and creates the
         repository. The number is ruled out, and the next attempt runs, if
@@ -928,11 +955,19 @@ class TemplateService:
         taken = await self._list_docs_taken_serial_numbers(
             series=template_values["series"], docs_registrar=docs_registrar
         )
+        # A number GitHub refuses because another creation took its name
+        # since this listing is ruled out like any other, so no later
+        # attempt needs to list the repositories again.
+        series_numbers = await self._list_github_serial_numbers(
+            github_org=template_values["github_org"],
+            series=template_values["series"],
+        )
         skipped: list[SkippedSerialNumber] = []
         rendered: RenderedProject | None = None
         for attempt in range(1, MAX_SERIAL_ATTEMPTS + 1):
-            number = await self._assign_technote_repo_serial(
+            number = self._assign_technote_repo_serial(
                 template_values,
+                series_numbers=series_numbers,
                 exclude=taken | {skip.number for skip in skipped},
             )
             repository = self._name_repository(
@@ -941,14 +976,14 @@ class TemplateService:
             # Every newly assigned number gets its own render: the guard
             # renders again whenever the values changed since the last one.
             rendered = (
-                self._render_project(
+                await self._render_project(
                     template=template,
                     template_values=template_values,
                     git_ref=git_ref,
                     work_dir=work_dir,
                 )
                 if rendered is None
-                else self._rerender_if_stale(
+                else await self._rerender_if_stale(
                     rendered,
                     template=template,
                     template_values=template_values,
@@ -1525,10 +1560,50 @@ class TemplateService:
             else ""
         )
 
-    async def _assign_technote_repo_serial(
+    async def _list_github_serial_numbers(
+        self, *, github_org: str, series: str
+    ) -> frozenset[int]:
+        """List the serial numbers of a series' repositories in a GitHub
+        organization.
+
+        This walks every repository in the organization, so a creation does
+        it once, however many numbers it tries.
+
+        Parameters
+        ----------
+        github_org
+            The GitHub organization.
+        series
+            The document series, such as ``SQR``, in any case.
+
+        Returns
+        -------
+        frozenset of int
+            The serial numbers of the series' repositories.
+        """
+        f = self._github_client_factory
+        ghclient = await f.create_installation_client_for_org(github_org)
+        repo_iter = ghclient.getiter(
+            "/orgs{/org}/repos", url_vars={"org": github_org}
+        )
+        series_numbers: set[int] = set()
+        async for repo_info in repo_iter:
+            number = _parse_serial_number(series, repo_info["name"])
+            if number is not None:
+                series_numbers.add(number)
+
+        self._logger.debug(
+            "Collected existing numbers for series",
+            series=series,
+            series_numbers=sorted(series_numbers),
+        )
+        return frozenset(series_numbers)
+
+    def _assign_technote_repo_serial(
         self,
         template_values: dict[str, str],
         *,
+        series_numbers: Collection[int],
         exclude: Collection[int] = frozenset(),
     ) -> int:
         """Assign a repository serial number for a technote and update the
@@ -1543,6 +1618,9 @@ class TemplateService:
         template_values
             The template values, giving the GitHub organization and the
             series. Updated with the assigned serial number.
+        series_numbers
+            The serial numbers of the series' repositories in the GitHub
+            organization, from `_list_github_serial_numbers`.
         exclude
             Numbers ruled out during this creation, which are never
             assigned even if no repository in the series has them.
@@ -1554,24 +1632,6 @@ class TemplateService:
         """
         org_name = template_values["github_org"]
         series = template_values["series"].lower()
-
-        # Get repository names from GitHub for this org
-        f = self._github_client_factory
-        ghclient = await f.create_installation_client_for_org(org_name)
-        repo_iter = ghclient.getiter(
-            "/orgs{/org}/repos", url_vars={"org": org_name}
-        )
-        series_numbers = []
-        async for repo_info in repo_iter:
-            number = _parse_serial_number(series, repo_info["name"])
-            if number is not None:
-                series_numbers.append(number)
-
-        self._logger.debug(
-            "Collected existing numbers for series, series_numbers",
-            series=series,
-            series_numbers=series_numbers,
-        )
 
         new_number = self._propose_number(series_numbers, exclude=exclude)
         serial_number = _format_serial_number(new_number)
@@ -1614,7 +1674,7 @@ class TemplateService:
             number += 1
         return number
 
-    def _render_project(
+    async def _render_project(
         self,
         *,
         template: ProjectTemplate,
@@ -1624,6 +1684,9 @@ class TemplateService:
     ) -> RenderedProject:
         """Render a project template into a fresh directory and keep the
         values it was rendered from.
+
+        Cookiecutter renders in a worker thread, so the event loop stays
+        free for other handlers and the Kafka consumer's heartbeats.
 
         Parameters
         ----------
@@ -1655,7 +1718,10 @@ class TemplateService:
         values = copy.deepcopy(template_values)
         render_dir = Path(mkdtemp(prefix="render-", dir=work_dir))
         try:
-            project_dir = self._render_template(
+            # Cookiecutter renders synchronously and runs the template's
+            # hooks, so it runs in a worker thread.
+            project_dir = await _run_in_thread(
+                self._render_template,
                 template=template,
                 template_values=copy.deepcopy(values),
                 tmp_dir=render_dir,
@@ -1675,7 +1741,7 @@ class TemplateService:
         logger.info("template_render_succeeded", project_dir=str(project_dir))
         return RenderedProject(project_dir=project_dir, template_values=values)
 
-    def _rerender_if_stale(
+    async def _rerender_if_stale(
         self,
         rendered: RenderedProject,
         *,
@@ -1730,7 +1796,7 @@ class TemplateService:
             git_ref=git_ref,
             changed_keys=changed,
         )
-        return self._render_project(
+        return await self._render_project(
             template=template,
             template_values=template_values,
             git_ref=git_ref,
@@ -1749,6 +1815,8 @@ class TemplateService:
 
         LaTeX templates then get the lsst-texmf submodule as a second commit
         and push, since adding it needs the network and a git remote.
+
+        This blocks on git and the network, so run it in a worker thread.
         """
         git_repo = GitClone.init_repo(
             path=rendered.project_dir, github_client=github_client

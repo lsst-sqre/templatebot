@@ -501,7 +501,7 @@ async def test_author_service_outage_is_logged_as_an_abandoned_creation(
 async def test_abandoned_project_is_reported_to_the_channel(
     httpx2_mock: respx.MockRouter,
 ) -> None:
-    """A failure inside ``_assign_technote_repo_serial`` must reach the user
+    """A failure inside ``_list_github_serial_numbers`` must reach the user
     as a ``chat.update`` on the trigger message, and must still propagate so
     FastStream logs the traceback.
     """
