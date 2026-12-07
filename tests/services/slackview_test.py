@@ -51,9 +51,11 @@ from tests.services.template_test import (
     DOCVERSE_DOCUMENT_MODAL_VALUES,
     DOCVERSE_DOCUMENT_SLUG,
     DOCVERSE_MODAL_VALUES,
+    DOCVERSE_PROJECTS_URL,
     DOCVERSE_PUBLISHED_URL,
     DOCVERSE_REPO_URL,
     DOCVERSE_SLUG,
+    GAFAELFAWR_PROVISION_URL,
     GAFAELFAWR_USERNAME,
     LTD_MODAL_VALUES,
     LTD_REPO_URL,
@@ -1809,6 +1811,7 @@ async def test_docverse_failure_reports_the_gafaelfawr_project(
     assert "42" in report
     assert GAFAELFAWR_USERNAME in report
     assert "No project was created" not in report
+    assert "may exist" not in report
 
 
 @pytest.mark.asyncio
@@ -1841,9 +1844,13 @@ async def test_docverse_failure_alert_shows_the_docverse_error_type(
     assert fields["Repository"] == DOCVERSE_REPO_URL
     assert "42" in fields["Gafaelfawr GitHub project"]
     assert GAFAELFAWR_USERNAME in fields["Gafaelfawr GitHub project"]
+    # Docverse refused the project, so it is not one that may exist.
     assert "Docverse project" not in fields
+    assert "Docverse project (may exist)" not in fields
     assert fields["Docverse error type"] == "conflict"
-    assert "DocverseApiError" in request.content.decode()
+    alert = request.content.decode()
+    assert "DocverseApiError" in alert
+    assert "may exist" not in alert
 
 
 @pytest.mark.asyncio
@@ -1925,6 +1932,168 @@ async def test_failed_ltd_push_reports_the_ltd_product(
     assert "Docverse project" not in fields
 
 
+async def submit_with_unconfirmed_resource(
+    resource: str,
+    respx_mock: respx.MockRouter,
+    *,
+    alert_webhook: str | None = None,
+) -> None:
+    """Submit a project whose creation fails on a request that was sent but
+    whose outcome is unknown, so that its resource may exist.
+
+    Parameters
+    ----------
+    resource
+        Which request fails: ``docverse``, the Docverse project's, which
+        times out; ``gafaelfawr``, the Gafaelfawr GitHub project's, which
+        times out on every attempt; or ``ltd``, the request for the LTD
+        Keeper product that LTD Keeper accepted, which fails.
+    respx_mock
+        The respx router.
+    alert_webhook
+        The operator alert webhook, if any.
+    """
+    timeout = httpx.ReadTimeout("timed out")
+    match resource:
+        case "docverse":
+            mock_docverse(respx_mock)
+            respx_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=timeout)
+            await submit_docverse_technote(
+                FakeGitHubClient(), alert_webhook=alert_webhook
+            )
+        case "gafaelfawr":
+            mock_docverse(respx_mock)
+            respx_mock.post(GAFAELFAWR_PROVISION_URL).mock(side_effect=timeout)
+            await submit_docverse_technote(
+                FakeGitHubClient(), alert_webhook=alert_webhook
+            )
+        case "ltd":
+            mock_ltd_keeper(respx_mock, slug="testdoc")
+            respx_mock.get("https://keeper.lsst.codes/products/testdoc").mock(
+                return_value=httpx.Response(503)
+            )
+            await submit_ltd_document(
+                FakeGitHubClient(), alert_webhook=alert_webhook
+            )
+
+
+UNCONFIRMED_RESOURCE_CASES = [
+    pytest.param(
+        "docverse",
+        DOCVERSE_REPO_URL,
+        "Docverse project",
+        f"`{DOCVERSE_SLUG}` in the `rubin` organization",
+        id="docverse",
+    ),
+    pytest.param(
+        "gafaelfawr",
+        DOCVERSE_REPO_URL,
+        "Gafaelfawr GitHub project",
+        f"bot user `{GAFAELFAWR_USERNAME}`",
+        id="gafaelfawr",
+    ),
+    pytest.param(
+        "ltd", LTD_REPO_URL, "LSST the Docs product", "`testdoc`", id="ltd"
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+@pytest.mark.parametrize(
+    ("resource", "repo_url", "heading", "description"),
+    UNCONFIRMED_RESOURCE_CASES,
+)
+async def test_unconfirmed_resource_is_one_the_user_hears_may_exist(
+    resource: str,
+    repo_url: str,
+    heading: str,
+    description: str,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """A resource whose creation was requested but not confirmed is listed
+    for the user apart from what was created, as one that may exist too.
+    """
+    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with pytest.raises(ProjectCreationError):
+        await submit_with_unconfirmed_resource(resource, respx_mock)
+
+    report = route.calls[-1].request.content.decode()
+    may_exist = report.index("may exist too")
+    assert report.index(repo_url) < may_exist
+    assert report.index(f"*{heading}:* {description}") > may_exist
+    assert "No project was created" not in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+@pytest.mark.parametrize(
+    ("resource", "repo_url", "heading", "description"),
+    UNCONFIRMED_RESOURCE_CASES,
+)
+async def test_unconfirmed_resource_alert_asks_to_check_for_it(
+    resource: str,
+    repo_url: str,
+    heading: str,
+    description: str,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The operator alert gives a resource whose creation was requested but
+    not confirmed a field marked as one that may exist, and asks the
+    operator to check for it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+
+    with pytest.raises(ProjectCreationError):
+        await submit_with_unconfirmed_resource(
+            resource, respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    request = alert_route.calls[-1].request
+    fields = alert_fields(request)
+    assert fields["Repository"] == repo_url
+    assert fields[f"{heading} (may exist)"] == description
+    assert heading not in fields
+    assert "check for them" in request.content.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_largest_partial_creation_alert_fits_slacks_field_limit(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The partial creation with the most fields -- a Docverse server error,
+    which leaves the repository and the Gafaelfawr GitHub project created,
+    the Docverse project that may exist and Docverse's error type -- still
+    fits the 10 fields Slack allows in the operator alert.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    mock_docverse(respx_mock, response=safir_error(500, "internal_error"))
+
+    with pytest.raises(ProjectCreationError):
+        await submit_docverse_technote(
+            FakeGitHubClient(), alert_webhook=ALERT_WEBHOOK_URL
+        )
+
+    fields = alert_fields(alert_route.calls[-1].request)
+    assert "Docverse project (may exist)" in fields
+    assert fields["Docverse error type"] == "internal_error"
+    assert len(fields) <= 10
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_partial_creation_is_logged_with_the_step_and_resources(
@@ -1996,6 +2165,40 @@ async def test_partial_creation_log_carries_the_service_error_type(
     assert markers[0]["gafaelfawr_error_type"] == "github_project_overlap"
     assert markers[0]["github_repo_url"] == DOCVERSE_REPO_URL
     assert "gafaelfawr_project_id" not in markers[0]
+    # Gafaelfawr refused the project, so nothing may exist.
+    assert not any(key.startswith("may_exist_") for key in markers[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
+async def test_partial_creation_log_names_what_may_exist(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """The abandoned-creation marker names a Docverse project whose request
+    timed out apart from the created resources, as one that may exist.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+
+    with capture_logs() as logs, pytest.raises(ProjectCreationError):
+        await submit_with_unconfirmed_resource("docverse", respx_mock)
+
+    markers = [
+        entry
+        for entry in logs
+        if entry["event"] == "project_creation_abandoned"
+    ]
+    assert len(markers) == 1
+    marker = markers[0]
+    assert marker["failed_step"] == "create_docverse_project"
+    assert marker["error_type"] == "ReadTimeout"
+    assert marker["github_repo_url"] == DOCVERSE_REPO_URL
+    assert marker["gafaelfawr_username"] == GAFAELFAWR_USERNAME
+    assert marker["may_exist_docverse_org"] == "rubin"
+    assert marker["may_exist_docverse_slug"] == DOCVERSE_SLUG
+    assert "docverse_slug" not in marker
+    assert "may_exist_gafaelfawr_username" not in marker
 
 
 @pytest.mark.asyncio

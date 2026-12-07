@@ -44,7 +44,11 @@ from templatebot.storage.slack.variablesmodal import (
 from templatebot.templateannotation import TemplateAnnotationError
 
 from .alerts import request_alert_fields
-from .creationprogress import CreatedResources, ProjectCreationError
+from .creationprogress import (
+    CreatedResources,
+    PossibleResources,
+    ProjectCreationError,
+)
 from .docsregistration import (
     DocsProjectField,
     DocverseNotConfiguredError,
@@ -124,6 +128,20 @@ def _service_error_type(error: Exception) -> tuple[str, str] | None:
             return "Docverse", error_type
         case _:
             return None
+
+
+def _describe_docverse_project(*, org: str | None, slug: str) -> str:
+    """Name a Docverse project, whether it was created or may exist."""
+    return f"`{slug}` in the `{org}` organization"
+
+
+def _format_resource_list(resources: list[tuple[str, str]]) -> str:
+    """Format resources, as their headings and descriptions, as a bulleted
+    list for the user's message.
+    """
+    return "\n".join(
+        f"• *{heading}:* {description}" for heading, description in resources
+    )
 
 
 def _split_lines(text: str, max_length: int) -> list[str]:
@@ -425,8 +443,8 @@ class SlackViewService:
             # A step failed after the GitHub repository was created, and
             # nothing is rolled back. The user must not hear that nothing
             # was created: both they and the operators hear which step
-            # failed and what already exists, so an operator can finish or
-            # clean up the project by hand.
+            # failed, what already exists and what may exist, so an operator
+            # can finish or clean up the project by hand.
             await self._report_abandoned_creation(
                 error=e,
                 metadata=private_metadata,
@@ -656,7 +674,7 @@ class SlackViewService:
             type rather than by message, since its text is not written for
             the user. For a `ProjectCreationError` the marker log and the
             operator alert report the failed step's own error, along with
-            the step and what had been created.
+            the step, what had been created and what may exist.
         metadata
             The modal's private metadata, carrying the template name and the
             Slack message that triggered it.
@@ -710,8 +728,8 @@ class SlackViewService:
         dict
             The error's message and type. For a `ProjectCreationError`
             these are of the failed step's own error, joined by the failed
-            step and every created resource. A Gafaelfawr or Docverse error
-            adds the service's error type.
+            step, every created resource and every resource that may exist.
+            A Gafaelfawr or Docverse error adds the service's error type.
         """
         context: dict[str, str | int] = {}
         cause = error
@@ -719,6 +737,7 @@ class SlackViewService:
             cause = error.cause
             context["failed_step"] = error.step.value
             context.update(error.created.log_context)
+            context.update(error.may_exist.log_context)
         context["error"] = str(cause)
         context["error_type"] = type(cause).__name__
         service_error = _service_error_type(cause)
@@ -907,25 +926,31 @@ class SlackViewService:
 
         Unlike every other failure message, this one cannot say that nothing
         was created. It names the failed step in plain terms and lists what
-        already exists, which is not removed. Since a new attempt would
-        start a second project alongside the first, the user is asked to
-        wait for the operators rather than try again, and the submitted
-        values are handed back in case they are asked to.
+        already exists, which is not removed, and then anything the failed
+        step may have created. Since a new attempt would start a second
+        project alongside the first, the user is asked to wait for the
+        operators rather than try again, and the submitted values are handed
+        back in case they are asked to.
         """
         text = (
             "I couldn't finish creating your project from the "
             f"`{metadata.template_name}` template."
         )
-        resources = "\n".join(
-            f"• *{heading}:* {description}"
-            for heading, description in self._describe_created_resources(
-                error.created
-            )
+        resources = _format_resource_list(
+            self._describe_created_resources(error.created)
+        )
+        possible_resources = self._describe_possible_resources(error.may_exist)
+        may_exist = (
+            "\n\nI also asked for the following, but couldn't confirm "
+            "whether it was created, so it may exist too:\n\n"
+            f"{_format_resource_list(possible_resources)}"
+            if possible_resources
+            else ""
         )
         detail = (
             f"{text}\n\nSomething went wrong while {error.step.description}. "
             "By then, part of your project had already been created, and it "
-            f"hasn't been removed:\n\n{resources}\n\n"
+            f"hasn't been removed:\n\n{resources}{may_exist}\n\n"
             f"{self._operator_follow_up()} It's best not to try again until "
             "it's been sorted out."
             "\n\nHere are the values you submitted, in case you're asked to "
@@ -963,9 +988,8 @@ class SlackViewService:
             )
             resources.append(("Gafaelfawr GitHub project", gafaelfawr_project))
         if created.docverse_slug is not None:
-            docverse_project = (
-                f"`{created.docverse_slug}` in the `{created.docverse_org}` "
-                "organization"
+            docverse_project = _describe_docverse_project(
+                org=created.docverse_org, slug=created.docverse_slug
             )
             if created.docverse_published_url is not None:
                 docverse_project += (
@@ -975,6 +999,50 @@ class SlackViewService:
         if created.ltd_product_slug is not None:
             resources.append(
                 ("LSST the Docs product", f"`{created.ltd_product_slug}`")
+            )
+        return resources
+
+    def _describe_possible_resources(
+        self, may_exist: PossibleResources
+    ) -> list[tuple[str, str]]:
+        """Describe each resource a failed creation may have left behind.
+
+        Like `_describe_created_resources`, this serves both the user's
+        message and the operator alert, which list these resources apart
+        from the created ones.
+
+        Parameters
+        ----------
+        may_exist
+            What the failed step may have created.
+
+        Returns
+        -------
+        list of tuple of str
+            A heading and a description for each resource that may exist,
+            with the same headings as the created resources.
+        """
+        resources = []
+        if may_exist.gafaelfawr_username is not None:
+            resources.append(
+                (
+                    "Gafaelfawr GitHub project",
+                    f"bot user `{may_exist.gafaelfawr_username}`",
+                )
+            )
+        if may_exist.docverse_slug is not None:
+            resources.append(
+                (
+                    "Docverse project",
+                    _describe_docverse_project(
+                        org=may_exist.docverse_org,
+                        slug=may_exist.docverse_slug,
+                    ),
+                )
+            )
+        if may_exist.ltd_product_slug is not None:
+            resources.append(
+                ("LSST the Docs product", f"`{may_exist.ltd_product_slug}`")
             )
         return resources
 
@@ -1335,9 +1403,13 @@ class SlackViewService:
         error type as a field of its own.
 
         For a `ProjectCreationError` the alert also names the failed step
-        and gives a field to each resource that already exists, so an
-        operator can finish or clean up the project by hand; the exception
-        is the failed step's own error.
+        and gives a field to each resource that already exists, and to each
+        resource that may exist, marked as such, so an operator can finish
+        or clean up the project by hand; the exception is the failed step's
+        own error. Each of the four kinds of resource gets one field at
+        most, since it is either created or may exist, so with the four
+        fields naming the request, the failed step and the service's error
+        type, the alert never has more than the 10 fields Slack allows.
         """
         noun = "file" if metadata.type == "file" else "project"
         message = (
@@ -1362,6 +1434,19 @@ class SlackViewService:
                 for heading, text in self._describe_created_resources(
                     error.created
                 )
+            )
+            possible_resources = self._describe_possible_resources(
+                error.may_exist
+            )
+            if possible_resources:
+                message += (
+                    " Those marked (may exist) were requested but not "
+                    "confirmed, and may have been created too: check for "
+                    "them."
+                )
+            fields.extend(
+                SlackTextField(heading=f"{heading} (may exist)", text=text)
+                for heading, text in possible_resources
             )
         if isinstance(cause, NoFreeSerialNumberError):
             fields.append(

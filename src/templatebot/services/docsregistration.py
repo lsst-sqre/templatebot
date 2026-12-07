@@ -11,12 +11,20 @@ from typing import ClassVar
 from docverse.models import (
     DefaultEditionConfig,
     OrgRole,
-    Project,
     ProjectCreate,
     ProjectGitHubBindingCreate,
 )
-from httpx import codes
+from httpx import (
+    ConnectError,
+    ConnectTimeout,
+    HTTPStatusError,
+    PoolTimeout,
+    Request,
+    TransportError,
+    codes,
+)
 from pydantic import ValidationError
+from rubin.repertoire import RepertoireError
 from structlog.stdlib import BoundLogger
 
 from templatebot.storage.docverseclient import (
@@ -26,6 +34,7 @@ from templatebot.storage.docverseclient import (
 )
 from templatebot.storage.gafaelfawrclient import (
     GITHUB_BOT_USERNAME_MAX_LENGTH,
+    GafaelfawrApiError,
     GafaelfawrClient,
     GafaelfawrNotDiscoveredError,
     GitHubProject,
@@ -37,7 +46,7 @@ from templatebot.templateannotation import (
     LtdDocsSettings,
 )
 
-from .creationprogress import CreationProgress, CreationStep
+from .creationprogress import CreationProgress, CreationStep, PossibleResources
 
 __all__ = [
     "CreatedRepository",
@@ -66,6 +75,73 @@ Each is a setup problem: a missing organization, a token Docverse does not
 accept, or no role in the organization. Any other failure, such as a server
 error, is not.
 """
+
+
+_UNSENT_REQUEST_ERRORS = (ConnectError, ConnectTimeout, PoolTimeout)
+"""Transport errors raised before a request reaches the service.
+
+Each is raised while waiting for or opening a connection, so the request
+was never sent. This proves that a request that is never retried created
+nothing. A retried request may have reached the service on an earlier
+attempt.
+"""
+
+
+def _ltd_product_not_created(error: Exception) -> bool:
+    """Whether an error of `LtdClient.register_ltd_product` proves that LTD
+    Keeper created no product.
+
+    Only a 4xx rejection of the product's POST request, or a failure to
+    connect for it, proves that. Any other failure leaves it unknown,
+    including any failure of the follow-up GET request, which is only sent
+    once LTD Keeper accepted the product.
+    """
+    match error:
+        case HTTPStatusError(request=Request(method="POST"), response=r):
+            return r.status_code < codes.INTERNAL_SERVER_ERROR
+        case TransportError(request=Request(method="POST")):
+            return isinstance(error, _UNSENT_REQUEST_ERRORS)
+        case _:
+            return False
+
+
+def _docverse_project_not_created(error: Exception) -> bool:
+    """Whether an error of `DocverseClient.create_project` proves that
+    Docverse created no project.
+
+    A 4xx rejection proves that, and so does a failure before the request
+    was sent: service discovery failing, or a failure to connect, since the
+    request is never retried. Any other failure leaves it unknown: a server
+    error, a timeout or lost connection once the request was sent, or a
+    success response that can't be read.
+    """
+    match error:
+        case DocverseApiError(status_code=status_code):
+            return status_code < codes.INTERNAL_SERVER_ERROR
+        case DocverseNotDiscoveredError() | RepertoireError():
+            return True
+        case _:
+            return isinstance(error, _UNSENT_REQUEST_ERRORS)
+
+
+def _github_project_not_created(error: Exception) -> bool:
+    """Whether an error of `GafaelfawrClient.provision_github_project`
+    proves that Gafaelfawr created no GitHub project.
+
+    A 4xx rejection proves that, since provisioning is idempotent and an
+    earlier attempt's project would have been returned instead, and so does
+    service discovery failing before any request was sent. Any other failure
+    leaves it unknown: a server error or a transport error after the
+    retries, even a failure to connect, since an earlier attempt may have
+    reached Gafaelfawr, or a success response that can't be read.
+    """
+    match error:
+        case GafaelfawrApiError(status_code=status_code):
+            return status_code < codes.INTERNAL_SERVER_ERROR
+        case GafaelfawrNotDiscoveredError() | RepertoireError():
+            return True
+        case _:
+            return False
 
 
 def _docverse_length_limits(field: str) -> tuple[int, int]:
@@ -467,7 +543,9 @@ class DocsRegistrar(ABC):
             The Slack ID of the user who requested the project.
         progress
             The progress of the project's creation. Each registration step
-            runs as a step of it, and records what it creates in it.
+            runs as a step of it, sends the request that creates its
+            resource within `CreationProgress.creating`, and records what it
+            creates in it.
 
         Returns
         -------
@@ -477,8 +555,8 @@ class DocsRegistrar(ABC):
         Raises
         ------
         ProjectCreationError
-            Raised if a registration step fails, naming the step and what
-            had been created before it.
+            Raised if a registration step fails, naming the step, what had
+            been created before it and what it may have created.
         """
 
 
@@ -537,12 +615,18 @@ class LtdDocsRegistrar(DocsRegistrar):
         progress: CreationProgress,
     ) -> DocsSite:
         with progress.step(CreationStep.register_ltd_product):
-            ltd_info = await self._ltd_client.register_ltd_product(
-                slug=project.slug,
-                title=project.title,
-                github_repo=repository.html_url,
-                main_mode=self._settings.main_mode,
-            )
+            token = await self._ltd_client.get_token()
+            with progress.creating(
+                PossibleResources(ltd_product_slug=project.slug),
+                proves_not_created=_ltd_product_not_created,
+            ):
+                ltd_info = await self._ltd_client.register_ltd_product(
+                    token=token,
+                    slug=project.slug,
+                    title=project.title,
+                    github_repo=repository.html_url,
+                    main_mode=self._settings.main_mode,
+                )
         progress.created = replace(
             progress.created, ltd_product_slug=project.slug
         )
@@ -896,7 +980,9 @@ class DocverseDocsRegistrar(DocsRegistrar):
 
             - `~CreationStep.provision_gafaelfawr_project` if Gafaelfawr
               rejects the GitHub project
-              (`~templatebot.storage.gafaelfawrclient.GafaelfawrApiError`).
+              (`~templatebot.storage.gafaelfawrclient.GafaelfawrApiError`),
+              or the request fails without showing whether Gafaelfawr
+              provisioned it, in which case the GitHub project may exist.
               Nothing has been sent to Docverse.
             - `~CreationStep.check_github_project` if the Gafaelfawr GitHub
               project trusts a different repository
@@ -905,9 +991,20 @@ class DocverseDocsRegistrar(DocsRegistrar):
             - `~CreationStep.create_docverse_project` if Docverse rejects
               the project, for example because its slug already exists in
               the organization
-              (`~templatebot.storage.docverseclient.DocverseApiError`).
+              (`~templatebot.storage.docverseclient.DocverseApiError`), or
+              the request fails without showing whether Docverse created
+              it, in which case the Docverse project may exist.
         """
-        with progress.step(CreationStep.provision_gafaelfawr_project):
+        github_repo = f"{repository.owner}/{repository.name}"
+        with (
+            progress.step(CreationStep.provision_gafaelfawr_project),
+            progress.creating(
+                PossibleResources(
+                    gafaelfawr_username=derive_github_bot_username(github_repo)
+                ),
+                proves_not_created=_github_project_not_created,
+            ),
+        ):
             github_project = await self._provision_github_project(
                 project, repository=repository, user_id=user_id
             )
@@ -919,9 +1016,18 @@ class DocverseDocsRegistrar(DocsRegistrar):
         with progress.step(CreationStep.check_github_project):
             self._check_github_project(github_project, repository=repository)
         with progress.step(CreationStep.create_docverse_project):
-            created = await self._create_docverse_project(
+            request = self._docverse_project_request(
                 project, repository=repository
             )
+            with progress.creating(
+                PossibleResources(
+                    docverse_org=self._settings.org, docverse_slug=request.slug
+                ),
+                proves_not_created=_docverse_project_not_created,
+            ):
+                created = await self._docverse_client.create_project(
+                    org=self._settings.org, project=request
+                )
         published_url = (
             created.default_edition.published_url
             if created.default_edition is not None
@@ -935,22 +1041,18 @@ class DocverseDocsRegistrar(DocsRegistrar):
         )
         self._logger.info(
             "docverse_project_created",
-            github_repo=f"{repository.owner}/{repository.name}",
+            github_repo=github_repo,
             docverse_slug=created.slug,
             docverse_project_id=created.id,
             published_url=published_url,
         )
         return DocsSite(published_url=published_url)
 
-    async def _create_docverse_project(
+    def _docverse_project_request(
         self, project: DocsProject, *, repository: CreatedRepository
-    ) -> Project:
-        """Create the Docverse project, bound to the repository.
-
-        Raises
-        ------
-        templatebot.storage.docverseclient.DocverseApiError
-            Raised if Docverse rejects the project.
+    ) -> ProjectCreate:
+        """Build the request that creates the Docverse project, bound to the
+        repository.
         """
         request = ProjectCreate(
             slug=project.slug,
@@ -966,9 +1068,7 @@ class DocverseDocsRegistrar(DocsRegistrar):
             request.default_edition = DefaultEditionConfig(
                 tracking_mode=self._settings.tracking_mode
             )
-        return await self._docverse_client.create_project(
-            org=self._settings.org, project=request
-        )
+        return request
 
     async def _provision_github_project(
         self,

@@ -30,6 +30,7 @@ from templatekit.repo import FileTemplate, ProjectTemplate
 from templatebot.services.creationprogress import (
     CreatedResources,
     CreationStep,
+    PossibleResources,
     ProjectCreationError,
 )
 from templatebot.services.docsregistration import (
@@ -2635,6 +2636,8 @@ async def test_docverse_slug_conflict_propagates_after_the_repository(
         gafaelfawr_project_id=42,
         gafaelfawr_username=GAFAELFAWR_USERNAME,
     )
+    # Docverse refused the project, so it does not exist.
+    assert exc_info.value.may_exist == PossibleResources()
     cause = exc_info.value.cause
     assert isinstance(cause, DocverseApiError)
     assert cause.status_code == 409
@@ -2643,6 +2646,99 @@ async def test_docverse_slug_conflict_propagates_after_the_repository(
     assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
     assert github_client.patched == []
     assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(httpx.ReadTimeout("timed out"), id="timeout"),
+        pytest.param(
+            httpx.RemoteProtocolError("connection lost"), id="connection-lost"
+        ),
+        pytest.param(httpx.Response(503), id="server-error"),
+        pytest.param(
+            httpx.Response(201, text="<html>Created</html>"),
+            id="unparsable-success",
+        ),
+        pytest.param(
+            httpx.Response(201, json={"slug": DOCVERSE_SLUG}),
+            id="incomplete-success",
+        ),
+    ],
+)
+async def test_unconfirmed_docverse_project_may_exist(
+    outcome: httpx.Response | Exception,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A Docverse project request that was sent but whose outcome is
+    unknown -- it timed out or lost its connection, Docverse answered with a
+    server error, or its success response can't be read -- leaves the
+    Docverse project as one that may exist, alongside what was created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    route = respx_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=[outcome])
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.step == CreationStep.create_docverse_project
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL,
+        gafaelfawr_project_id=42,
+        gafaelfawr_username=GAFAELFAWR_USERNAME,
+    )
+    assert exc_info.value.may_exist == PossibleResources(
+        docverse_org="rubin", docverse_slug=DOCVERSE_SLUG
+    )
+    # Reporting the project is all: it is neither retried nor removed.
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(httpx.ConnectError("refused"), id="connect-error"),
+        pytest.param(httpx.ConnectTimeout("timed out"), id="connect-timeout"),
+        pytest.param(safir_error(403, "permission_denied"), id="rejected"),
+    ],
+)
+async def test_docverse_project_that_was_never_created_is_not_reported(
+    outcome: httpx.Response | Exception,
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A Docverse project request that never reached Docverse, or that
+    Docverse rejected, proves no Docverse project was created.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_docverse(respx_mock)
+    respx_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=[outcome])
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.step == CreationStep.create_docverse_project
+    assert exc_info.value.may_exist == PossibleResources()
 
 
 @pytest.mark.asyncio
@@ -2693,9 +2789,59 @@ LTD_REPO_URL = "https://github.com/lsst-sqre/testdoc"
 """The repository ``ltd_annotated`` creates from `LTD_MODAL_VALUES`."""
 
 
+@dataclass(frozen=True)
+class LtdRegistrationFailure:
+    """An LTD Keeper request that fails a product registration."""
+
+    method: str
+    """The method of the failing request."""
+
+    url: str
+    """The URL of the failing request."""
+
+    status_code: int
+    """The status LTD Keeper answers the request with."""
+
+    may_exist: PossibleResources
+    """What the failure leaves as resources that may exist."""
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            LtdRegistrationFailure(
+                method="POST",
+                url="https://keeper.lsst.codes/products/",
+                status_code=500,
+                may_exist=PossibleResources(ltd_product_slug="testdoc"),
+            ),
+            id="server-error",
+        ),
+        pytest.param(
+            LtdRegistrationFailure(
+                method="POST",
+                url="https://keeper.lsst.codes/products/",
+                status_code=400,
+                may_exist=PossibleResources(),
+            ),
+            id="rejected",
+        ),
+        pytest.param(
+            LtdRegistrationFailure(
+                method="GET",
+                url="https://keeper.lsst.codes/token",
+                status_code=503,
+                may_exist=PossibleResources(),
+            ),
+            id="no-token",
+        ),
+    ],
+)
 async def test_failed_ltd_registration_reports_the_repository(
+    failure: LtdRegistrationFailure,
     respx_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
@@ -2703,13 +2849,17 @@ async def test_failed_ltd_registration_reports_the_repository(
     """An LTD Keeper registration that fails once the repository exists is
     a creation error naming the LTD Keeper step and the repository, and
     nothing is pushed.
+
+    A server error in answer to the product's request leaves unknown whether
+    LTD Keeper created the product, so it may exist. A 4xx rejection of it,
+    or a failure to get the token the request needs, proves it does not.
     """
     respx_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     mock_ltd_keeper(respx_mock, slug="testdoc")
-    respx_mock.post("https://keeper.lsst.codes/products/").mock(
-        return_value=httpx.Response(500)
+    respx_mock.route(method=failure.method, url=failure.url).mock(
+        return_value=httpx.Response(failure.status_code)
     )
 
     with pytest.raises(ProjectCreationError) as exc_info:
@@ -2723,8 +2873,43 @@ async def test_failed_ltd_registration_reports_the_repository(
     assert exc_info.value.created == CreatedResources(
         github_repo_url=LTD_REPO_URL
     )
+    assert exc_info.value.may_exist == failure.may_exist
     assert isinstance(exc_info.value.cause, httpx.HTTPStatusError)
     assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+async def test_ltd_product_whose_lookup_fails_may_exist(
+    respx_mock: respx.MockRouter, github_client: FakeGitHubClient
+) -> None:
+    """LTD Keeper accepts the product, but the follow-up request for it
+    fails. The product is not reported as created, since the step never
+    finished, but as one that may exist, so an operator knows to check for
+    it.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(respx_mock, slug="testdoc")
+    respx_mock.get("https://keeper.lsst.codes/products/testdoc").mock(
+        return_value=httpx.Response(503)
+    )
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="ltd_annotated",
+            github_client=github_client,
+            modal_values=LTD_MODAL_VALUES,
+        )
+
+    assert exc_info.value.step == CreationStep.register_ltd_product
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=LTD_REPO_URL
+    )
+    assert exc_info.value.may_exist == PossibleResources(
+        ltd_product_slug="testdoc"
+    )
 
 
 @pytest.mark.asyncio
@@ -3112,6 +3297,8 @@ async def test_gafaelfawr_rejection_stops_before_docverse(
     assert exc_info.value.created == CreatedResources(
         github_repo_url=DOCVERSE_REPO_URL
     )
+    # Gafaelfawr refused the project, so it does not exist.
+    assert exc_info.value.may_exist == PossibleResources()
     cause = exc_info.value.cause
     assert exc_info.value.__cause__ is cause
     assert isinstance(cause, GafaelfawrApiError)
@@ -3121,6 +3308,69 @@ async def test_gafaelfawr_rejection_stops_before_docverse(
     assert [repo["name"] for repo in github_client.created] == [DOCVERSE_SLUG]
     assert docverse_route.call_count == 0
     assert git_clone.pushes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        pytest.param(
+            [httpx.Response(502) for _ in range(MAX_ATTEMPTS)],
+            id="server-error",
+        ),
+        pytest.param(
+            [httpx.ReadTimeout("timed out") for _ in range(MAX_ATTEMPTS)],
+            id="timeout",
+        ),
+        pytest.param(
+            [
+                httpx.ReadTimeout("timed out"),
+                *(
+                    httpx.ConnectError("refused")
+                    for _ in range(MAX_ATTEMPTS - 1)
+                ),
+            ],
+            id="timeout-then-unreachable",
+        ),
+        pytest.param(
+            [httpx.Response(201, text="<html>Created</html>")],
+            id="unparsable-success",
+        ),
+    ],
+)
+async def test_unconfirmed_gafaelfawr_project_may_exist(
+    outcomes: list[httpx.Response | Exception],
+    respx_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A Gafaelfawr GitHub project whose provisioning was sent but whose
+    outcome is unknown, once the retries are exhausted, may exist. A failure
+    to connect proves nothing after an earlier attempt that may have reached
+    Gafaelfawr. Nothing is sent to Docverse.
+    """
+    respx_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    docverse_route = mock_docverse(respx_mock)
+    respx_mock.post(GAFAELFAWR_PROVISION_URL).mock(side_effect=outcomes)
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="technote_docverse",
+            github_client=github_client,
+            modal_values=DOCVERSE_MODAL_VALUES,
+            docverse=True,
+        )
+
+    assert exc_info.value.step == CreationStep.provision_gafaelfawr_project
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=DOCVERSE_REPO_URL
+    )
+    assert exc_info.value.may_exist == PossibleResources(
+        gafaelfawr_username=GAFAELFAWR_USERNAME
+    )
+    assert docverse_route.call_count == 0
 
 
 NO_GAFAELFAWR_CASES = [
