@@ -2229,19 +2229,30 @@ async def test_docverse_tracking_mode_is_sent_only_when_annotated(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            BadRequest(HTTPStatus.UNPROCESSABLE_ENTITY), id="rejected"
+        ),
+        pytest.param(httpx2.ConnectError("refused"), id="unreachable"),
+    ],
+)
 async def test_failed_homepage_update_does_not_fail_the_creation(
+    error: Exception,
     httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
-    """The homepage is cosmetic: if GitHub rejects the update, the failure
-    is logged and the rendered tree is still pushed and reported.
+    """The homepage is cosmetic: if GitHub rejects the update or can't be
+    reached for it, the failure is logged and the rendered tree is still
+    pushed and reported.
     """
     slack_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     mock_docverse(httpx2_mock)
-    github_client.patch_error = BadRequest(HTTPStatus.UNPROCESSABLE_ENTITY)
+    github_client.patch_error = error
 
     with capture_logs() as logs:
         await create_project(
@@ -2263,7 +2274,7 @@ async def test_failed_homepage_update_does_not_fail_the_creation(
     assert len(events) == 1
     assert events[0]["log_level"] == "warning"
     assert events[0]["homepage"] == DOCVERSE_PUBLISHED_URL
-    assert events[0]["error_type"] == "BadRequest"
+    assert events[0]["error_type"] == type(error).__name__
     assert events[0]["docs_platform"] == "docverse"
     assert events[0]["docverse_org"] == "rubin"
     assert events[0]["github_repo"] == f"lsst-sqre-testing/{DOCVERSE_SLUG}"
@@ -2912,6 +2923,57 @@ async def test_ltd_product_whose_lookup_fails_may_exist(
     assert exc_info.value.may_exist == PossibleResources(
         ltd_product_slug="testdoc"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
+@pytest.mark.parametrize(
+    ("error", "may_exist"),
+    [
+        pytest.param(
+            httpx2.ConnectError("refused"),
+            PossibleResources(),
+            id="never-sent",
+        ),
+        pytest.param(
+            httpx2.ReadTimeout("timed out"),
+            PossibleResources(ltd_product_slug="testdoc"),
+            id="sent",
+        ),
+    ],
+)
+async def test_ltd_product_may_exist_unless_its_request_was_never_sent(
+    error: Exception,
+    may_exist: PossibleResources,
+    httpx2_mock: respx.MockRouter,
+    github_client: FakeGitHubClient,
+) -> None:
+    """A transport error for the product's request proves that LTD Keeper
+    created no product only if it was raised before the request was sent,
+    as a refused connection is. A timeout once the request was sent leaves
+    it unknown, so the product may exist.
+    """
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
+        return_value=httpx.Response(200, json=OK)
+    )
+    mock_ltd_keeper(httpx2_mock, slug="testdoc")
+    httpx2_mock.post("https://keeper.lsst.codes/products/").mock(
+        side_effect=error
+    )
+
+    with pytest.raises(ProjectCreationError) as exc_info:
+        await create_project(
+            template="ltd_annotated",
+            github_client=github_client,
+            modal_values=LTD_MODAL_VALUES,
+        )
+
+    assert exc_info.value.step == CreationStep.register_ltd_product
+    assert exc_info.value.created == CreatedResources(
+        github_repo_url=LTD_REPO_URL
+    )
+    assert exc_info.value.may_exist == may_exist
+    assert exc_info.value.cause is error
 
 
 @pytest.mark.asyncio
