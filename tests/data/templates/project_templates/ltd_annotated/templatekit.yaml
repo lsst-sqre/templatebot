@@ -1,0 +1,24 @@
+name: "LTD-annotated document"
+group: "Testing"
+dialog_title: "Create a document"
+dialog_fields:
+  - key: "name"
+    label: "Repository name"
+    hint: "Name of the Git repository."
+    component: "text"
+  - key: "title"
+    label: "Document title"
+    hint: "The title of the document."
+    component: "text"
+  - key: "github_org"
+    label: "GitHub organization"
+    hint: "The repository will be created in this GitHub organization."
+    component: "select"
+
+# Not a technote_*, latex_lsstdoc or test_report template, so only this
+# annotation registers it with LSST the Docs, in lsst_doc mode.
+templatebot:
+  docs:
+    platform: ltd
+    ltd:
+      main_mode: lsst_doc

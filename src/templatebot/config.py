@@ -213,7 +213,8 @@ class Config(BaseSettings):
         title="HTTP timeout (seconds)",
         description=(
             "Timeout, in seconds, applied to every outbound request made "
-            "with the shared HTTP client (Slack, GitHub, and LSST the Docs). "
+            "with the shared HTTP client (Slack, GitHub, LSST the Docs, "
+            "Repertoire, Gafaelfawr, and Docverse). "
             "The connection phase of a request uses its own fixed timeout; "
             "see `templatebot.factory.CONNECT_TIMEOUT`."
         ),
@@ -271,8 +272,35 @@ class Config(BaseSettings):
         ),
     )
 
+    gafaelfawr_token: SecretStr | None = Field(
+        None,
+        title="Gafaelfawr token",
+        description=(
+            "Gafaelfawr token templatebot uses as a bearer token for the "
+            "Gafaelfawr GitHub project API and the Docverse API. It needs "
+            "the `admin:github-oidc-provision` scope to provision GitHub "
+            "projects, and access to Docverse. Docverse registration also "
+            "needs the `REPERTOIRE_BASE_URL` environment variable for "
+            "service discovery. When either is unset, templatebot runs "
+            "normally but rejects templates that register their "
+            "documentation with Docverse before creating anything."
+        ),
+    )
+
     template_repo_url: HttpUrl = Field(
         description="URL of the template repository"
+    )
+
+    template_repo_ref: str = Field(
+        "main",
+        title="Template repository Git ref",
+        description=(
+            "Git ref of the template repository that templatebot offers "
+            "templates from. It takes a branch or tag name, not a commit "
+            "SHA, since the repository is cloned with `git clone --branch`. "
+            "Set it to a branch to try template changes in a deployment "
+            "before they are merged to `main`."
+        ),
     )
 
     template_cache_dir: Path = Field(

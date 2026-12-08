@@ -1,0 +1,24 @@
+name: "Technote with an invalid annotation"
+group: "Testing"
+dialog_title: "Create a technote"
+dialog_fields:
+  - key: "title"
+    label: "Technote title"
+    hint: "Don't include the document's handle and avoid rst markup."
+    component: "text"
+  - label: "Series"
+    component: "select"
+    preset_options:
+      - label: "Test"
+        value: "test"
+        presets:
+          series: "TESTN"
+          github_org: "lsst-sqre-testing"
+
+# "hugo" is not a documentation platform templatebot knows. The template must
+# fail in preflight rather than fall back to the technote_* name rule.
+templatebot:
+  docs:
+    platform: hugo
+    hugo:
+      theme: default

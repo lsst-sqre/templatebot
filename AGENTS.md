@@ -10,27 +10,27 @@ Development uses [uv](https://docs.astral.sh/uv/) (0.11.x) and Python 3.14 (see 
 
 ### Setup
 ```bash
-make init          # uv sync --frozen --all-groups + install pre-commit hooks
+make init          # uv sync --frozen --all-groups + prek install (git pre-commit hook)
 make update        # update-deps then init
-make update-deps   # Update uv.lock + pre-commit hooks + scripts/update-uv-version.sh
+make update-deps   # Update uv.lock + hook revisions (prek autoupdate) + scripts/update-uv-version.sh
 ```
 
 ### Make targets (convenience wrappers)
 ```bash
 make help          # List the available targets
-make lint          # Lint the code with pre-commit
+make lint          # Lint the code with prek
 make typing        # Run mypy
 make test          # Run the test suite (requires Docker for Kafka)
 make run           # Run the application in development mode
 ```
 
-The `lint` target delegates to `uv run --only-group=lint pre-commit run --all-files`; `typing`, `test`, and `run` delegate to the corresponding nox sessions.
+The `lint` target delegates to `uv run --only-group=lint prek run --all-files` ([prek](https://github.com/j178/prek) is a drop-in replacement for pre-commit that reads the same `.pre-commit-config.yaml`); `typing`, `test`, and `run` delegate to the corresponding nox sessions.
 
 ### Testing and Linting (via nox)
 nox is installed in its own dependency group, so invoke it through uv:
 ```bash
 uv run --only-group=nox nox                                          # Run all default sessions (lint, typing, test)
-uv run --only-group=nox nox -s lint                                  # Pre-commit hooks
+uv run --only-group=nox nox -s lint                                  # Pre-commit hooks, run with prek
 uv run --only-group=nox nox -s typing                                # mypy
 uv run --only-group=nox nox -s test                                  # pytest (requires Docker for Kafka testcontainer)
 uv run --only-group=nox nox -s test-coverage                         # pytest + coverage report (used in CI)
@@ -69,7 +69,7 @@ uv run --only-group=nox nox -s scriv-collect -- --add --version X.Y.Z  # Collect
 
 - **Python 3.14** (`.python-version`)
 - **Line length**: 79 characters
-- **Ruff**: `select = ["ALL"]` with curated ignores (see `ruff-shared.toml`). Format and lint via pre-commit.
+- **Ruff**: `select = ["ALL"]` with curated ignores (see `ruff-shared.toml`). Format and lint via prek, using the hooks in `.pre-commit-config.yaml`.
 - **mypy**: Strict — `disallow_untyped_defs`, `disallow_incomplete_defs`, Pydantic plugin enabled.
 - **Docstrings**: NumPy convention. Not required for handlers (`D103` ignored) or tests.
 - **pytest**: `asyncio_mode = "strict"` — all async tests/fixtures need `@pytest.mark.asyncio`. Test files named `*_test.py`.

@@ -48,6 +48,7 @@ class LtdClient:
     async def register_ltd_product(
         self,
         *,
+        token: str,
         slug: str,
         title: str,
         github_repo: str,
@@ -55,8 +56,16 @@ class LtdClient:
     ) -> dict[str, Any]:
         """Register a new product on LSST the Docs.
 
+        The product is created with a POST request, which is never retried,
+        and then read back with a GET request of the URL LTD Keeper answers
+        with.
+
         Parameters
         ----------
+        token
+            An auth token from `get_token`. Getting it first, apart from
+            this call, lets the caller tell a failure that comes before the
+            product's request is sent from one that comes after.
         slug
             The *slug* is the sub-domain component of the lsst.io domain.
         title
@@ -86,7 +95,6 @@ class LtdClient:
 
         self._logger.debug("Registering product on LTD", url=url, payload=data)
 
-        token = await self.get_token()
         auth = BasicAuth(username=token, password="")
 
         r = await self._http_client.post(url, json=data, auth=auth)
