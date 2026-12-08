@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -15,21 +16,21 @@ from templatebot.storage.slack import SlackApiError, SlackWebApiClient
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_post_json_retries_transient_failures(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Two read timeouts are retried away and the third attempt's payload is
     returned, leaving one retry log line per retry.
     """
-    route = respx_mock.post("https://slack.com/api/chat.update").mock(
+    route = httpx2_mock.post("https://slack.com/api/chat.update").mock(
         side_effect=[
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
             httpx.Response(200, json={"ok": True, "ts": "1234.5678"}),
         ]
     )
 
     with capture_logs() as logs:
-        async with httpx.AsyncClient() as http_client:
+        async with httpx2.AsyncClient() as http_client:
             client = SlackWebApiClient(
                 http_client=http_client,
                 token=SecretStr("xoxb-testing-123"),
@@ -49,10 +50,10 @@ async def test_post_json_retries_transient_failures(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_get_retries_transient_failures(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """``get`` is opted into the same retry behavior as ``post_json``."""
-    route = respx_mock.get("https://slack.com/api/users.info").mock(
+    route = httpx2_mock.get("https://slack.com/api/users.info").mock(
         side_effect=[
             httpx.Response(503),
             httpx.Response(200, json={"ok": True, "user": {"id": "U1"}}),
@@ -60,7 +61,7 @@ async def test_get_retries_transient_failures(
     )
 
     with capture_logs() as logs:
-        async with httpx.AsyncClient() as http_client:
+        async with httpx2.AsyncClient() as http_client:
             client = SlackWebApiClient(
                 http_client=http_client,
                 token=SecretStr("xoxb-testing-123"),
@@ -77,19 +78,19 @@ async def test_get_retries_transient_failures(
 
 @pytest.mark.asyncio
 async def test_post_json_raises_on_slack_rejection(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A ``ok: false`` payload becomes a `SlackApiError` that names both the
     API method and Slack's error code.
     """
-    route = respx_mock.post("https://slack.com/api/chat.update").mock(
+    route = httpx2_mock.post("https://slack.com/api/chat.update").mock(
         return_value=httpx.Response(
             200, json={"ok": False, "error": "channel_not_found"}
         )
     )
 
     body = {"channel": "C1", "ts": "1234", "text": "hello"}
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         client = SlackWebApiClient(
             http_client=http_client,
             token=SecretStr("xoxb-testing-123"),
@@ -110,18 +111,18 @@ async def test_post_json_raises_on_slack_rejection(
 
 @pytest.mark.asyncio
 async def test_get_raises_on_slack_rejection(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """``get`` surfaces ``ok: false`` the same way ``post_json`` does, with
     the query parameters standing in for the request body.
     """
-    respx_mock.get("https://slack.com/api/users.info").mock(
+    httpx2_mock.get("https://slack.com/api/users.info").mock(
         return_value=httpx.Response(
             200, json={"ok": False, "error": "user_not_found"}
         )
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         client = SlackWebApiClient(
             http_client=http_client,
             token=SecretStr("xoxb-testing-123"),
@@ -138,15 +139,15 @@ async def test_get_raises_on_slack_rejection(
 
 @pytest.mark.asyncio
 async def test_post_json_returns_payload_when_ok(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A successful response is still returned decoded and unchanged."""
     payload = {"ok": True, "channel": "C1", "ts": "1234.5678"}
-    respx_mock.post("https://slack.com/api/chat.update").mock(
+    httpx2_mock.post("https://slack.com/api/chat.update").mock(
         return_value=httpx.Response(200, json=payload)
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         client = SlackWebApiClient(
             http_client=http_client,
             token=SecretStr("xoxb-testing-123"),

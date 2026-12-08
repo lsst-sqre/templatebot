@@ -53,7 +53,7 @@ def _fake_process_context(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "_fake_process_context")
 async def test_view_submission_survives_an_unknown_author_id(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """An unknown author ID must not reach the consumer as an exception.
 
@@ -62,8 +62,8 @@ async def test_view_submission_survives_an_unknown_author_id(
     Driving this through the broker exercises the real `Factory` wiring that
     the service-level tests replace with hand-built fakes.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    update_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    update_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     payload = make_payload(

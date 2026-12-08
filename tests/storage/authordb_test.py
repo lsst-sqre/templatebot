@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -18,7 +19,7 @@ from templatebot.storage.retry import MAX_ATTEMPTS
 AUTHOR_URL = "https://roundtable.lsst.cloud/ook/authors/nobody"
 
 
-def make_client(http_client: httpx.AsyncClient) -> AuthorDb:
+def make_client(http_client: httpx2.AsyncClient) -> AuthorDb:
     """Build an `AuthorDb` bound to a test HTTP client."""
     return AuthorDb(http_client, structlog.get_logger(__name__))
 
@@ -26,14 +27,14 @@ def make_client(http_client: httpx.AsyncClient) -> AuthorDb:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_missing_author_is_not_found(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A 404 is the user's own typo, so it becomes an `AuthorNotFoundError`
     naming the ID and is never retried.
     """
-    route = respx_mock.get(AUTHOR_URL).mock(return_value=httpx.Response(404))
+    route = httpx2_mock.get(AUTHOR_URL).mock(return_value=httpx.Response(404))
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         with pytest.raises(AuthorNotFoundError) as exc_info:
             await make_client(http_client).get_author("nobody")
 
@@ -45,50 +46,50 @@ async def test_missing_author_is_not_found(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_persistent_server_error_is_a_service_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A 5xx is transient, so it is retried; once the attempts are spent it
     becomes an `AuthorServiceError` rather than a bare httpx error.
     """
-    route = respx_mock.get(AUTHOR_URL).mock(return_value=httpx.Response(503))
+    route = httpx2_mock.get(AUTHOR_URL).mock(return_value=httpx.Response(503))
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         with pytest.raises(AuthorServiceError) as exc_info:
             await make_client(http_client).get_author("nobody")
 
     assert route.call_count == MAX_ATTEMPTS
-    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+    assert isinstance(exc_info.value.__cause__, httpx2.HTTPStatusError)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_transport_failure_is_a_service_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A connection that never reaches Ook is an outage, not a bad ID."""
-    respx_mock.get(AUTHOR_URL).mock(
-        side_effect=httpx.ConnectError("connection refused")
+    httpx2_mock.get(AUTHOR_URL).mock(
+        side_effect=httpx2.ConnectError("connection refused")
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         with pytest.raises(AuthorServiceError) as exc_info:
             await make_client(http_client).get_author("nobody")
 
-    assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
+    assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
 
 
 @pytest.mark.asyncio
 async def test_unparsable_body_is_a_service_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A 200 carrying something that is not an author is the service
     misbehaving, so it is reported the same way as an outage.
     """
-    respx_mock.get(AUTHOR_URL).mock(
+    httpx2_mock.get(AUTHOR_URL).mock(
         return_value=httpx.Response(200, json={"unexpected": "payload"})
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         with pytest.raises(AuthorServiceError) as exc_info:
             await make_client(http_client).get_author("nobody")
 
@@ -97,10 +98,10 @@ async def test_unparsable_body_is_a_service_error(
 
 @pytest.mark.asyncio
 async def test_successful_lookup_returns_the_author(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The happy path is untouched by the error handling around it."""
-    route = respx_mock.get(
+    route = httpx2_mock.get(
         "https://roundtable.lsst.cloud/ook/authors/sickj"
     ).mock(
         return_value=httpx.Response(
@@ -117,7 +118,7 @@ async def test_successful_lookup_returns_the_author(
         )
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         author = await make_client(http_client).get_author("sickj")
 
     assert author.internal_id == "sickj"

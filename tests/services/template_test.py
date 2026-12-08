@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Self, cast
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -184,7 +185,7 @@ def renderer(monkeypatch: pytest.MonkeyPatch) -> FakeRenderer:
 
 
 def make_service(
-    http_client: httpx.AsyncClient, *, github_client: FakeGitHubClient
+    http_client: httpx2.AsyncClient, *, github_client: FakeGitHubClient
 ) -> TemplateService:
     """Build a `TemplateService` wired to fakes for everything but Slack."""
     logger = structlog.get_logger("templatebot")
@@ -215,7 +216,7 @@ async def create_project(
     template_name: str = "safir_fastapi_app",
 ) -> None:
     """Run ``create_project_from_template`` against the fakes."""
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
         await service.create_project_from_template(
             template=ProjectTemplate(
@@ -230,20 +231,20 @@ async def create_project(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
 async def test_failed_opening_status_update_does_not_abort_creation(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
     """A ``chat.update`` that fails every attempt while posting the opening
     status message must not discard the project the user asked for.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
             # The opening "I'm creating your new project..." update, failing
             # on every retry.
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
             # The final "Your new project is ready!" summary.
             httpx.Response(200, json=OK),
         ]
@@ -266,17 +267,17 @@ async def test_failed_opening_status_update_does_not_abort_creation(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
 async def test_failed_status_update_is_logged(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
 ) -> None:
     """A swallowed status-update failure still names the Slack method and the
     underlying error, so the operator can find it.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
             httpx.Response(200, json=OK),
         ]
     )
@@ -300,19 +301,19 @@ async def test_failed_status_update_is_logged(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer")
 async def test_failed_final_summary_does_not_abort_creation(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
     """The final summary is cosmetic too: losing it leaves the repository in
     place rather than raising out of the job.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
             httpx.Response(200, json=OK),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
         ]
     )
 
@@ -325,19 +326,19 @@ async def test_failed_final_summary_does_not_abort_creation(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
 async def test_lost_final_summary_logs_the_repository_url(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
 ) -> None:
     """A lost final summary is the one swallowed failure that costs the user
     something: the repository exists but its URL never reaches Slack. The log
     event has to carry the URL so an operator can hand it over.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
             httpx.Response(200, json=OK),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
         ]
     )
 
@@ -359,7 +360,7 @@ async def test_lost_final_summary_logs_the_repository_url(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "renderer", "git_clone")
 async def test_unknown_author_propagates_without_a_slack_message(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
 ) -> None:
     """An unknown author ID leaves this service silent.
@@ -369,10 +370,10 @@ async def test_unknown_author_propagates_without_a_slack_message(
     service does is let the typed exception through untouched, after the
     opening status update it had already posted.
     """
-    respx_mock.get("https://roundtable.lsst.cloud/ook/authors/nobody").mock(
+    httpx2_mock.get("https://roundtable.lsst.cloud/ook/authors/nobody").mock(
         return_value=httpx.Response(404)
     )
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -395,22 +396,22 @@ async def test_unknown_author_propagates_without_a_slack_message(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_create_file_from_template_survives_failed_update(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     file_template: FileTemplate,
     github_client: FakeGitHubClient,
 ) -> None:
     """``create_file_from_template``'s only Slack call is a status update, so
     it must not raise either.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
         ]
     )
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         service = make_service(http_client, github_client=github_client)
         await service.create_file_from_template(
             template=file_template,
@@ -424,7 +425,7 @@ async def test_create_file_from_template_survives_failed_update(
 @pytest.mark.parametrize("failure", ["github", "render", "push"])
 async def test_real_failures_still_propagate(
     failure: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
     renderer: FakeRenderer,
@@ -432,7 +433,7 @@ async def test_real_failures_still_propagate(
     """Only cosmetic Slack updates are swallowed: the steps that do the real
     work still fail the job.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -460,9 +461,9 @@ no ``handle`` field.
 """
 
 
-def mock_author(respx_mock: respx.MockRouter) -> None:
+def mock_author(httpx2_mock: respx.MockRouter) -> None:
     """Mock the author database's record for ``sickj``."""
-    respx_mock.get("https://roundtable.lsst.cloud/ook/authors/sickj").mock(
+    httpx2_mock.get("https://roundtable.lsst.cloud/ook/authors/sickj").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -478,7 +479,9 @@ def mock_author(respx_mock: respx.MockRouter) -> None:
     )
 
 
-def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
+def mock_ltd_keeper(
+    httpx2_mock: respx.MockRouter, *, slug: str
+) -> respx.Route:
     """Mock the LTD Keeper calls behind ``LtdClient.register_ltd_product``.
 
     Returns
@@ -488,13 +491,13 @@ def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
         slug, title, repository and main mode.
     """
     product_url = f"https://keeper.lsst.codes/products/{slug}"
-    respx_mock.get("https://keeper.lsst.codes/token").mock(
+    httpx2_mock.get("https://keeper.lsst.codes/token").mock(
         return_value=httpx.Response(200, json={"token": "ltd-token"})
     )
-    route = respx_mock.post("https://keeper.lsst.codes/products/").mock(
+    route = httpx2_mock.post("https://keeper.lsst.codes/products/").mock(
         return_value=httpx.Response(201, headers={"Location": product_url})
     )
-    respx_mock.get(product_url).mock(
+    httpx2_mock.get(product_url).mock(
         return_value=httpx.Response(200, json={"slug": slug})
     )
     return route
@@ -511,7 +514,7 @@ def mock_ltd_keeper(respx_mock: respx.MockRouter, *, slug: str) -> respx.Route:
 )
 async def test_latex_lsstdoc_is_named_for_its_series_and_serial_number(
     serial_number: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     git_clone: FakeGitClone,
 ) -> None:
@@ -520,9 +523,9 @@ async def test_latex_lsstdoc_is_named_for_its_series_and_serial_number(
     derives the handle from those two values when it is rendered, which this
     test does for real.
     """
-    mock_author(respx_mock)
-    ltd_route = mock_ltd_keeper(respx_mock, slug="rdo-171")
-    slack_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    mock_author(httpx2_mock)
+    ltd_route = mock_ltd_keeper(httpx2_mock, slug="rdo-171")
+    slack_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -569,7 +572,7 @@ async def test_latex_lsstdoc_is_named_for_its_series_and_serial_number(
 )
 async def test_latex_lsstdoc_serial_number_must_be_a_number(
     serial_number: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     github_client: FakeGitHubClient,
     renderer: FakeRenderer,
 ) -> None:
@@ -577,8 +580,8 @@ async def test_latex_lsstdoc_serial_number_must_be_a_number(
     before anything is created, since it would otherwise become part of the
     repository name and the documentation slug.
     """
-    mock_author(respx_mock)
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    mock_author(httpx2_mock)
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -594,5 +597,5 @@ async def test_latex_lsstdoc_serial_number_must_be_a_number(
     assert renderer.calls == []
     # Nothing reached LTD Keeper.
     assert "keeper.lsst.codes" not in {
-        call.request.url.host for call in respx_mock.calls
+        call.request.url.host for call in httpx2_mock.calls
     }

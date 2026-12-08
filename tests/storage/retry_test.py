@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 import structlog
 
@@ -24,13 +24,13 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 def failing_response(
     status_code: int, headers: dict[str, str] | None = None
-) -> httpx.HTTPStatusError:
+) -> httpx2.HTTPStatusError:
     """Build an ``HTTPStatusError`` for a response with a given status."""
-    request = httpx.Request("POST", "https://example.com/api")
-    response = httpx.Response(
+    request = httpx2.Request("POST", "https://example.com/api")
+    response = httpx2.Response(
         status_code, headers=headers, request=request, json={}
     )
-    return httpx.HTTPStatusError(
+    return httpx2.HTTPStatusError(
         f"status {status_code}", request=request, response=response
     )
 
@@ -47,7 +47,7 @@ async def test_retries_transient_failure_and_returns_success(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise httpx.ReadTimeout("timed out")
+            raise httpx2.ReadTimeout("timed out")
         return "succeeded"
 
     result = await retry_async(flaky, logger=structlog.get_logger(__name__))
@@ -67,9 +67,9 @@ async def test_reraises_once_attempts_are_exhausted(
     async def always_failing() -> str:
         nonlocal attempts
         attempts += 1
-        raise httpx.ConnectError("connection refused")
+        raise httpx2.ConnectError("connection refused")
 
-    with pytest.raises(httpx.ConnectError, match="connection refused"):
+    with pytest.raises(httpx2.ConnectError, match="connection refused"):
         await retry_async(
             always_failing,
             policy=RetryPolicy(max_attempts=4),
@@ -115,7 +115,7 @@ async def test_non_transient_status_is_not_retried(
         attempts += 1
         raise failing_response(400)
 
-    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+    with pytest.raises(httpx2.HTTPStatusError) as excinfo:
         await retry_async(bad_request, logger=structlog.get_logger(__name__))
 
     assert excinfo.value.response.status_code == 400

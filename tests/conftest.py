@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from asgi_lifespan import LifespanManager
 from faststream_fastapi import FastStreamAPI
-from httpx import AsyncClient
+from httpx2 import AsyncClient
 
 from templatebot import main
 
@@ -43,8 +43,8 @@ async def app() -> AsyncIterator[FastStreamAPI]:
 
 @pytest_asyncio.fixture
 async def client(app: FastStreamAPI) -> AsyncIterator[AsyncClient]:
-    """Return an ``httpx.AsyncClient`` configured to talk to the test app."""
-    transport = httpx.ASGITransport(app=app)
+    """Return an ``httpx2.AsyncClient`` configured to talk to the test app."""
+    transport = httpx2.ASGITransport(app=app)
     async with AsyncClient(
         transport=transport, base_url="https://example.com/"
     ) as client:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from httpx import AsyncClient, Response
+from httpx2 import AsyncClient, Response
 from pydantic import SecretStr
 from structlog.stdlib import BoundLogger
 
@@ -44,7 +44,7 @@ class SlackWebApiClient:
 
         Raises
         ------
-        httpx.HTTPStatusError
+        httpx2.HTTPStatusError
             Raised if the request fails.
         """
         return await self.post_json(
@@ -92,7 +92,7 @@ class SlackWebApiClient:
 
         Raises
         ------
-        httpx.HTTPStatusError
+        httpx2.HTTPStatusError
             Raised if the request still fails after the retries are
             exhausted.
         SlackApiError
@@ -143,7 +143,7 @@ class SlackWebApiClient:
 
         Raises
         ------
-        httpx.HTTPStatusError
+        httpx2.HTTPStatusError
             Raised if the request still fails after the retries are
             exhausted.
         SlackApiError
