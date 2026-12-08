@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from httpx import HTTPError
+from httpx2 import HTTPError
 from rubin.squarebot.models.kafka import SquarebotSlackViewSubmissionValue
 from safir.slack.blockkit import (
     SlackBaseField,

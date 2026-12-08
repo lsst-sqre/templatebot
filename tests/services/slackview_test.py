@@ -6,6 +6,7 @@ import json
 from typing import Any, Literal, cast
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -123,7 +124,7 @@ async def submit_view(
         if alert_webhook is not None
         else None
     )
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         service = SlackViewService(
             logger=logger,
             slack_client=SlackWebApiClient(
@@ -199,14 +200,14 @@ async def submit_author_lookup_technote(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_unknown_author_id_is_answered_with_guidance(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A mistyped author ID is the user's to fix, so the seam replaces the
     trigger message with instructions -- exactly once, and without the
     generic apology -- and lets the submission end quietly.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -228,14 +229,14 @@ async def test_unknown_author_id_is_answered_with_guidance(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_submitted_values_keep_non_ascii_characters(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The values dump exists to be pasted back into a retry, so an accented
     name or a smart quote must come through as typed, not as a JSON unicode
     escape the user would paste back literally.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     title = "Zo\u00eb\u2019s technote"
@@ -254,16 +255,16 @@ async def test_submitted_values_keep_non_ascii_characters(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_unknown_author_id_alerts_the_operator_softly(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator alert names the author ID without dressing a user's typo
     up as an incident: no exception block, no abandoned-creation wording.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -283,13 +284,13 @@ async def test_unknown_author_id_alerts_the_operator_softly(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_unknown_author_id_logs_a_warning_not_an_incident(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The marker log for a missing author ID is its own warning-level event,
     so an operator scanning for abandoned creations never trips over one.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -317,16 +318,16 @@ async def test_unknown_author_id_logs_a_warning_not_an_incident(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_author_guidance_falls_back_to_a_new_message(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Guidance the user cannot see is no guidance, so a ``chat.update``
     that fails every retry falls back to a new message in the channel.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    respx_mock.post(CHAT_UPDATE_URL).mock(
-        side_effect=httpx.ReadTimeout("timed out")
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
+        side_effect=httpx2.ReadTimeout("timed out")
     )
-    post_route = respx_mock.post(CHAT_POST_MESSAGE_URL).mock(
+    post_route = httpx2_mock.post(CHAT_POST_MESSAGE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -339,18 +340,19 @@ async def test_author_guidance_falls_back_to_a_new_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.httpx2(assert_all_called=False)
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_author_guidance_without_a_configured_webhook(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Alerting is opt-in here too: with no webhook the user still gets their
     guidance and the operator still gets the log.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    update_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    update_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -367,14 +369,14 @@ async def test_author_guidance_without_a_configured_webhook(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_author_service_outage_asks_the_user_to_try_again(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """An author database that never answers says nothing about the author
     ID, so the user is asked to try again later rather than sent off to
     check an ID that is probably fine.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -397,17 +399,17 @@ async def test_author_service_outage_asks_the_user_to_try_again(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_author_service_outage_alerts_the_operator_fully(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The gentler message to the user buys the operator nothing: an
     unreachable author database is a real incident and gets the full
     abandoned-creation alert, exception block and all.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -427,13 +429,13 @@ async def test_author_service_outage_alerts_the_operator_fully(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_author_service_outage_is_logged_as_an_abandoned_creation(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """An outage loses a submission like any other terminal failure, so it
     keeps the error-level marker and propagates for FastStream's traceback.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(500))
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -460,7 +462,7 @@ async def test_author_service_outage_is_logged_as_an_abandoned_creation(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_abandoned_project_is_reported_to_the_channel(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A failure inside ``_assign_technote_repo_serial`` must reach the user
     as a ``chat.update`` on the trigger message, and must still propagate so
@@ -468,7 +470,7 @@ async def test_abandoned_project_is_reported_to_the_channel(
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -489,14 +491,14 @@ async def test_abandoned_project_is_reported_to_the_channel(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_abandoned_project_emits_marker_log(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The marker log names the request that was lost, so an operator can
     find it and recreate the project by hand.
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -520,26 +522,26 @@ async def test_abandoned_project_emits_marker_log(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_report_falls_back_to_a_new_message(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A broken ``chat.update`` is what caused this incident, so the report
     must not depend on one: it falls back to a new message in the channel.
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         side_effect=[
             # The opening status update, swallowed by TemplateService.
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
             # The failure report, failing every retry too.
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
         ]
     )
-    post_route = respx_mock.post(CHAT_POST_MESSAGE_URL).mock(
+    post_route = httpx2_mock.post(CHAT_POST_MESSAGE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -555,18 +557,18 @@ async def test_report_falls_back_to_a_new_message(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_failed_report_does_not_mask_the_original_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """When Slack is unreachable altogether, the caller must still see the
     error that actually abandoned the project.
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    respx_mock.post(CHAT_UPDATE_URL).mock(
-        side_effect=httpx.ReadTimeout("timed out")
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
+        side_effect=httpx2.ReadTimeout("timed out")
     )
-    respx_mock.post(CHAT_POST_MESSAGE_URL).mock(
-        side_effect=httpx.ReadTimeout("timed out")
+    httpx2_mock.post(CHAT_POST_MESSAGE_URL).mock(
+        side_effect=httpx2.ReadTimeout("timed out")
     )
 
     with capture_logs() as logs, pytest.raises(RuntimeError) as exc_info:
@@ -583,17 +585,17 @@ async def test_failed_report_does_not_mask_the_original_error(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_abandoned_project_alerts_the_operator(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A configured webhook gets an alert naming the template, channel, and
     user, so an operator learns about the loss without reading the logs.
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -611,17 +613,18 @@ async def test_abandoned_project_alerts_the_operator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.httpx2(assert_all_called=False)
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_no_alert_without_a_configured_webhook(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Alerting is opt-in: with no webhook the failure path is unchanged."""
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    update_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    update_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -636,18 +639,18 @@ async def test_no_alert_without_a_configured_webhook(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_failing_alert_does_not_affect_the_user_report(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A broken alert webhook must not cost the user their error message,
     nor mask the error that abandoned the project.
     """
     github_client = FakeGitHubClient()
     github_client.getiter_error = RuntimeError("GitHub is down")
-    update_route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    update_route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
-        side_effect=httpx.ReadTimeout("timed out")
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
+        side_effect=httpx2.ReadTimeout("timed out")
     )
 
     with pytest.raises(RuntimeError, match="GitHub is down"):
@@ -663,7 +666,7 @@ async def test_failing_alert_does_not_affect_the_user_report(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_abandoned_file_creation_is_reported(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """File-template submissions run through the same seam as projects."""
@@ -672,7 +675,7 @@ async def test_abandoned_file_creation_is_reported(
         raise RuntimeError("rendering exploded")
 
     monkeypatch.setattr(TemplateService, "create_file_from_template", explode)
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 

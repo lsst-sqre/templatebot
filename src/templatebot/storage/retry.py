@@ -1,6 +1,6 @@
 """Retry helper for outbound HTTP calls.
 
-httpx's own transport-level retries only cover connection errors, so they
+HTTPX2's own transport-level retries only cover connection errors, so they
 never re-issue a request that got as far as the server and then timed out
 waiting for the response. `retry_async` sits *above* the transport, wrapping
 a call that has already been through ``raise_for_status``, so read timeouts
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
-import httpx
+import httpx2
 from structlog.stdlib import BoundLogger
 
 __all__ = [
@@ -104,8 +104,8 @@ async def retry_async[T](
 
     Notes
     -----
-    A failure is transient if it is an `httpx.TransportError` (connection
-    failures and timeouts) or an `httpx.HTTPStatusError` carrying a 5xx or
+    A failure is transient if it is an `httpx2.TransportError` (connection
+    failures and timeouts) or an `httpx2.HTTPStatusError` carrying a 5xx or
     429 status. Everything else — a 4xx that is the caller's own fault, or
     any non-HTTP exception — propagates on the first attempt, because
     retrying it would only repeat the same failure.
@@ -115,7 +115,7 @@ async def retry_async[T](
         attempt += 1
         try:
             return await func()
-        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        except (httpx2.TransportError, httpx2.HTTPStatusError) as exc:
             if not _is_transient(exc):
                 raise
             if attempt >= policy.max_attempts:
@@ -147,19 +147,19 @@ async def _sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
-def _is_transient(exc: httpx.TransportError | httpx.HTTPStatusError) -> bool:
+def _is_transient(exc: httpx2.TransportError | httpx2.HTTPStatusError) -> bool:
     """Report whether a failure is worth retrying."""
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, httpx2.TransportError):
         return True
     status = exc.response.status_code
     return (
-        status >= httpx.codes.INTERNAL_SERVER_ERROR
-        or status == httpx.codes.TOO_MANY_REQUESTS
+        status >= httpx2.codes.INTERNAL_SERVER_ERROR
+        or status == httpx2.codes.TOO_MANY_REQUESTS
     )
 
 
 def _compute_delay(
-    exc: httpx.TransportError | httpx.HTTPStatusError,
+    exc: httpx2.TransportError | httpx2.HTTPStatusError,
     *,
     attempt: int,
     policy: RetryPolicy,
@@ -183,14 +183,14 @@ def _compute_delay(
 
 
 def _parse_retry_after(
-    exc: httpx.TransportError | httpx.HTTPStatusError,
+    exc: httpx2.TransportError | httpx2.HTTPStatusError,
 ) -> float | None:
     """Extract the ``Retry-After`` delay, in seconds, from a failure.
 
     Returns `None` when the failure carries no usable ``Retry-After`` header.
     Both header forms are accepted: a delay in seconds, and an HTTP date.
     """
-    if not isinstance(exc, httpx.HTTPStatusError):
+    if not isinstance(exc, httpx2.HTTPStatusError):
         return None
     value = exc.response.headers.get("Retry-After")
     if value is None:

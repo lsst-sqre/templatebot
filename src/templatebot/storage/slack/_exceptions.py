@@ -12,7 +12,7 @@ class SlackApiError(Exception):
 
     The Slack Web API reports application-level failures with an HTTP 200
     carrying ``{"ok": false, "error": "..."}``, so
-    `httpx.Response.raise_for_status` never fires for them. Raising this
+    `httpx2.Response.raise_for_status` never fires for them. Raising this
     instead of returning the payload keeps a Slack-side rejection from looking
     identical to a success.
 

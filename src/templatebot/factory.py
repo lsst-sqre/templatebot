@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Self
 
 import structlog
-from httpx import AsyncClient, Timeout
+from httpx2 import AsyncClient, Timeout
 from safir.slack.webhook import SlackWebhookClient
 from structlog.stdlib import BoundLogger
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from httpx import AsyncClient, HTTPError, HTTPStatusError, Response, codes
+from httpx2 import AsyncClient, HTTPError, HTTPStatusError, Response, codes
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 from structlog.stdlib import BoundLogger
 from uritemplate import URITemplate

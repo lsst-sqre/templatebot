@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from cookiecutter.main import cookiecutter
-from httpx import AsyncClient, HTTPError
+from httpx2 import AsyncClient, HTTPError
 from structlog.stdlib import BoundLogger
 from templatekit.repo import BaseTemplate, FileTemplate, ProjectTemplate
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 import structlog
 from pydantic import SecretStr
@@ -15,15 +15,15 @@ async def test_get_token_uses_shared_client_timeout() -> None:
     """``get_token`` inherits the shared client's timeout rather than
     setting its own.
     """
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json={"token": "ltd-token"})
+        return httpx2.Response(200, json={"token": "ltd-token"})
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        timeout=httpx.Timeout(30.0, connect=10.0),
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler),
+        timeout=httpx2.Timeout(30.0, connect=10.0),
     ) as http_client:
         client = LtdClient(
             username="user",
