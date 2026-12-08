@@ -1057,7 +1057,7 @@ class TemplateService:
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails to list the organization's projects.
             Nothing has been created when this is raised.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted. Nothing has been created when this is raised.
         """

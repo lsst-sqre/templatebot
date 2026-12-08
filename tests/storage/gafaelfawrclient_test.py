@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 import respx
@@ -75,7 +76,7 @@ async def client() -> AsyncIterator[GafaelfawrClient]:
     Repertoire.
     """
     logger = structlog.get_logger("templatebot")
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         yield GafaelfawrClient(
             http_client=http_client,
             discovery_client=DiscoveryClient(
@@ -88,13 +89,13 @@ async def client() -> AsyncIterator[GafaelfawrClient]:
 
 @pytest.mark.asyncio
 async def test_provision_posts_to_the_discovered_url(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """A project is provisioned from its template at the Gafaelfawr API that
     service discovery names, authenticated with templatebot's token.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         return_value=provisioned_response()
     )
 
@@ -131,13 +132,13 @@ async def test_provision_posts_to_the_discovered_url(
 
 @pytest.mark.asyncio
 async def test_provision_an_existing_project_is_success(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """A 200 means the repository was already provisioned from the same
     template, which is success too, recorded as not created.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         return_value=provisioned_response(200)
     )
 
@@ -224,20 +225,20 @@ ERROR_CASES = [
 @pytest.mark.parametrize("case", ERROR_CASES)
 async def test_provision_raises_a_typed_error(
     case: ErrorCase,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     client: GafaelfawrClient,
 ) -> None:
     """A rejected provisioning raises an error carrying Gafaelfawr's status
     code, error type and message, so an operator alert shows them. A client
     error is never retried.
     """
-    mock_discovery(respx_mock)
+    mock_discovery(httpx2_mock)
     detail: str | list[dict[str, str]] = (
         [{"msg": case.message, "type": case.error_type}]
         if case.error_type is not None
         else case.message
     )
-    route = respx_mock.post(PROVISION_URL).mock(
+    route = httpx2_mock.post(PROVISION_URL).mock(
         return_value=httpx.Response(case.status_code, json={"detail": detail})
     )
 
@@ -272,13 +273,13 @@ def github_unavailable() -> httpx.Response:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_provision_retries_github_unavailable(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """Provisioning is idempotent, so a 502 ``github_unavailable`` is
     retried, and the project from the retry is returned.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         side_effect=[github_unavailable(), provisioned_response()]
     )
 
@@ -297,15 +298,15 @@ async def test_provision_retries_github_unavailable(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_provision_retries_a_transport_error(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """A request that timed out may have provisioned the project, which the
     retry then gets back with a 200.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         side_effect=[
-            httpx.ReadTimeout("timed out"),
+            httpx2.ReadTimeout("timed out"),
             provisioned_response(200),
         ]
     )
@@ -324,13 +325,13 @@ async def test_provision_retries_a_transport_error(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_provision_raises_once_retries_are_exhausted(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """If GitHub stays unavailable, the typed error carries the 502 and
     Gafaelfawr's error type once every attempt has failed.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         side_effect=[github_unavailable() for _ in range(MAX_ATTEMPTS)]
     )
 
@@ -345,13 +346,13 @@ async def test_provision_raises_once_retries_are_exhausted(
 
 @pytest.mark.asyncio
 async def test_gafaelfawr_missing_from_discovery(
-    respx_mock: respx.MockRouter, client: GafaelfawrClient
+    httpx2_mock: respx.MockRouter, client: GafaelfawrClient
 ) -> None:
     """If service discovery doesn't list version v1 of Gafaelfawr's API,
     nothing is sent to it and the error says Gafaelfawr could not be found.
     """
-    mock_discovery(respx_mock, gafaelfawr=False)
-    route = respx_mock.post(PROVISION_URL).mock(
+    mock_discovery(httpx2_mock, gafaelfawr=False)
+    route = httpx2_mock.post(PROVISION_URL).mock(
         return_value=provisioned_response()
     )
 

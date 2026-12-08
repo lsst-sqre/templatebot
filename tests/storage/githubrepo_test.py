@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -28,7 +29,7 @@ async def create_repo(name: str = "testn-001") -> None:
     """Create a repository in ``lsst-sqre`` through a real gidgethub client,
     whose requests respx answers.
     """
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         github_repo = GitHubRepo(
             owner="lsst-sqre",
             name=name,
@@ -42,13 +43,13 @@ async def create_repo(name: str = "testn-001") -> None:
 
 @pytest.mark.asyncio
 async def test_taken_name_raises_a_name_conflict_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """GitHub's refusal of a name that already exists in the owner's account
     is a name-conflict error naming the owner and the name, chaining
     gidgethub's error.
     """
-    respx_mock.post(CREATE_REPO_URL).mock(
+    httpx2_mock.post(CREATE_REPO_URL).mock(
         return_value=httpx.Response(422, json=NAME_EXISTS_BODY)
     )
 
@@ -100,12 +101,12 @@ async def test_taken_name_raises_a_name_conflict_error(
 async def test_other_refusals_propagate_unchanged(
     status_code: int,
     body: dict[str, Any],
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Only a name that already exists becomes a name-conflict error. Any
     other refusal propagates as the error gidgethub raised for it.
     """
-    respx_mock.post(CREATE_REPO_URL).mock(
+    httpx2_mock.post(CREATE_REPO_URL).mock(
         return_value=httpx.Response(status_code, json=body)
     )
     expected = github_error(status_code, body)

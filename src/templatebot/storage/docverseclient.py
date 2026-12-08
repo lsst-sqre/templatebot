@@ -9,7 +9,7 @@ from docverse.models import (
     Project,
     ProjectCreate,
 )
-from httpx import AsyncClient, HTTPStatusError, Response, codes
+from httpx2 import AsyncClient, HTTPStatusError, Response, codes
 from pydantic import SecretStr, TypeAdapter
 from rubin.repertoire import DiscoveryClient
 from structlog.stdlib import BoundLogger
@@ -183,7 +183,7 @@ class DocverseClient:
             retries are exhausted.
         DocverseNotDiscoveredError
             Raised if service discovery has no Docverse API.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError
@@ -219,7 +219,7 @@ class DocverseClient:
             with a server error after the retries are exhausted.
         DocverseNotDiscoveredError
             Raised if service discovery has no Docverse API.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError
@@ -261,7 +261,7 @@ class DocverseClient:
             exhausted.
         DocverseNotDiscoveredError
             Raised if service discovery has no Docverse API.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError
@@ -305,7 +305,7 @@ class DocverseClient:
             still fails with a server error after the retries are exhausted.
         DocverseNotDiscoveredError
             Raised if service discovery has no Docverse API.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError
@@ -382,7 +382,7 @@ class DocverseClient:
 
         Returns
         -------
-        httpx.Response
+        httpx2.Response
             The successful response.
 
         Raises
@@ -390,7 +390,7 @@ class DocverseClient:
         DocverseApiError
             Raised if Docverse rejects the request, or if it still fails
             with a server error after the retries are exhausted.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         """

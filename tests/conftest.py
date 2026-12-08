@@ -16,6 +16,21 @@ from httpx2 import AsyncClient
 from templatebot import main
 
 
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Let every test leave routes of the pytest-httpx2 mock uncalled.
+
+    Unlike ``respx_mock``, ``httpx2_mock`` fails a test at teardown if any
+    route was registered but not called. The Docverse, Gafaelfawr and LTD
+    Keeper mock helpers each register every route of the creation flow they
+    mock, and the tests of failed creations stop partway through that flow,
+    so they never call the routes that come after the failure.
+    """
+    for item in items:
+        item.add_marker(pytest.mark.httpx2(assert_all_called=False))
+
+
 @pytest.fixture
 def _no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the retry helper's backoff instantaneous.

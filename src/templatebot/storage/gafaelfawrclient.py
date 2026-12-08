@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from httpx import AsyncClient, HTTPStatusError, Response, codes
+from httpx2 import AsyncClient, HTTPStatusError, Response, codes
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 from rubin.repertoire import DiscoveryClient
 from structlog.stdlib import BoundLogger
@@ -304,7 +304,7 @@ class GafaelfawrClient:
             with a server error after the retries are exhausted.
         GafaelfawrNotDiscoveredError
             Raised if service discovery has no Gafaelfawr ``v1`` API.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Gafaelfawr could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError

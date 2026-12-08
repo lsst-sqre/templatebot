@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 import respx
@@ -70,7 +71,7 @@ async def client() -> AsyncIterator[DocverseClient]:
     Repertoire.
     """
     logger = structlog.get_logger("templatebot")
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         yield DocverseClient(
             http_client=http_client,
             discovery_client=DiscoveryClient(
@@ -83,13 +84,15 @@ async def client() -> AsyncIterator[DocverseClient]:
 
 @pytest.mark.asyncio
 async def test_create_project_posts_to_the_discovered_url(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """A project is created in its organization at the Docverse API that
     service discovery names, authenticated with templatebot's token.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROJECTS_URL).mock(return_value=created_response())
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROJECTS_URL).mock(
+        return_value=created_response()
+    )
 
     project = await client.create_project(
         org="rubin", project=technote_project()
@@ -207,19 +210,19 @@ ERROR_CASES = [
 @pytest.mark.parametrize("case", ERROR_CASES)
 async def test_create_project_raises_a_typed_error(
     case: ErrorCase,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     client: DocverseClient,
 ) -> None:
     """A rejected project creation raises an error carrying Docverse's
     status code, error type and message, so an operator alert shows them.
     """
-    mock_discovery(respx_mock)
+    mock_discovery(httpx2_mock)
     response = (
         httpx.Response(case.status_code, json=case.body)
         if case.body is not None
         else httpx.Response(case.status_code, text="<html>Bad gateway</html>")
     )
-    respx_mock.post(PROJECTS_URL).mock(return_value=response)
+    httpx2_mock.post(PROJECTS_URL).mock(return_value=response)
 
     with pytest.raises(DocverseApiError) as exc_info:
         await client.create_project(org="rubin", project=technote_project())
@@ -234,14 +237,14 @@ async def test_create_project_raises_a_typed_error(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_create_project_is_never_retried(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """Creating a project is not idempotent, so even a transient failure is
     reported rather than retried: a retry could create the project twice or
     collide with the first attempt.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.post(PROJECTS_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.post(PROJECTS_URL).mock(
         side_effect=[httpx.Response(503), created_response()]
     )
 
@@ -254,13 +257,13 @@ async def test_create_project_is_never_retried(
 
 @pytest.mark.asyncio
 async def test_get_organization_reads_the_discovered_url(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """The organization is read from the Docverse API that service
     discovery names, authenticated with templatebot's token.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(ORG_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(ORG_URL).mock(
         return_value=httpx.Response(200, json=organization_json(org="rubin"))
     )
 
@@ -289,15 +292,15 @@ async def test_get_organization_raises_a_typed_error(
     status_code: int,
     error_type: str,
     message: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     client: DocverseClient,
 ) -> None:
     """A missing organization (404) or one templatebot has no role in (403)
     is a typed error carrying Docverse's status and error type, raised after
     a single request: a client error is never retried.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(ORG_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(ORG_URL).mock(
         return_value=httpx.Response(
             status_code,
             json={"detail": [{"msg": message, "type": error_type}]},
@@ -318,13 +321,13 @@ async def test_get_organization_raises_a_typed_error(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["reader", "uploader", "admin"])
 async def test_get_org_role_reads_the_callers_role(
-    role: str, respx_mock: respx.MockRouter, client: DocverseClient
+    role: str, httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """The caller's role in an organization is its entry in the listing of
     organizations the caller has a role in.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(ORGS_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(ORGS_URL).mock(
         return_value=httpx.Response(
             200,
             json=[
@@ -344,13 +347,13 @@ async def test_get_org_role_reads_the_callers_role(
 
 @pytest.mark.asyncio
 async def test_get_org_role_is_none_without_a_role(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """An organization missing from the listing is one templatebot has no
     role in.
     """
-    mock_discovery(respx_mock)
-    respx_mock.get(ORGS_URL).mock(
+    mock_discovery(httpx2_mock)
+    httpx2_mock.get(ORGS_URL).mock(
         return_value=httpx.Response(
             200, json=[organization_summary_json(org="other", role="admin")]
         )
@@ -361,13 +364,13 @@ async def test_get_org_role_is_none_without_a_role(
 
 @pytest.mark.asyncio
 async def test_get_project_is_none_for_a_free_slug(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """A 404 for the project means its slug is free. Soft-deleted projects
     are asked for too, since Docverse never reuses their slugs.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(PROJECT_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(PROJECT_URL).mock(
         return_value=httpx.Response(
             404,
             json={
@@ -393,14 +396,14 @@ async def test_get_project_is_none_for_a_free_slug(
 )
 async def test_get_project_returns_a_taken_slug(
     deleted: bool,  # noqa: FBT001
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     client: DocverseClient,
 ) -> None:
     """A project with the slug, live or soft-deleted, is returned, and a
     soft-deleted one carries its deletion date.
     """
-    mock_discovery(respx_mock)
-    respx_mock.get(PROJECT_URL, params={"include_deleted": "true"}).mock(
+    mock_discovery(httpx2_mock)
+    httpx2_mock.get(PROJECT_URL, params={"include_deleted": "true"}).mock(
         return_value=httpx.Response(
             200,
             json=project_json(
@@ -424,14 +427,14 @@ async def test_get_project_returns_a_taken_slug(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_get_project_raises_other_errors(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """Only a 404 means the slug is free: any other rejection is a typed
     error, so a project templatebot cannot see is never taken for a free
     slug.
     """
-    mock_discovery(respx_mock)
-    respx_mock.get(PROJECT_URL).mock(
+    mock_discovery(httpx2_mock)
+    httpx2_mock.get(PROJECT_URL).mock(
         return_value=httpx.Response(
             403,
             json={
@@ -463,13 +466,13 @@ def listed_project(slug: str, *, deleted: bool = False) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 async def test_list_projects_includes_soft_deleted_projects(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """An organization's projects are listed with the soft-deleted ones,
     whose slugs Docverse never releases, each carrying its deletion date.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(PROJECTS_URL).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(PROJECTS_URL).mock(
         return_value=httpx.Response(
             200,
             json=[
@@ -493,12 +496,12 @@ async def test_list_projects_includes_soft_deleted_projects(
 
 @pytest.mark.asyncio
 async def test_list_projects_follows_every_page(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """A listing spread over several pages is read to its last page, by
     following each page's ``Link rel="next"`` URL.
     """
-    mock_discovery(respx_mock)
+    mock_discovery(httpx2_mock)
     pages = {
         None: (["testn-001", "testn-002"], "page2"),
         "page2": (["testn-003", "testn-004"], "page3"),
@@ -517,7 +520,7 @@ async def test_list_projects_follows_every_page(
             json=[listed_project(slug) for slug in slugs],
         )
 
-    route = respx_mock.get(PROJECTS_URL).mock(side_effect=list_page)
+    route = httpx2_mock.get(PROJECTS_URL).mock(side_effect=list_page)
 
     projects = await client.list_projects("rubin")
 
@@ -596,13 +599,13 @@ GET_CASES = [
 @pytest.mark.usefixtures("_no_retry_sleep")
 @pytest.mark.parametrize("case", GET_CASES)
 async def test_get_retries_a_server_error(
-    case: GetCase, respx_mock: respx.MockRouter, client: DocverseClient
+    case: GetCase, httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """Reading from Docverse is safe to repeat, so a server error is retried
     and the answer from the retry is used.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(case.url).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(case.url).mock(
         side_effect=[httpx.Response(503), case.response]
     )
 
@@ -615,13 +618,13 @@ async def test_get_retries_a_server_error(
 @pytest.mark.usefixtures("_no_retry_sleep")
 @pytest.mark.parametrize("case", GET_CASES)
 async def test_get_raises_once_retries_are_exhausted(
-    case: GetCase, respx_mock: respx.MockRouter, client: DocverseClient
+    case: GetCase, httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """If Docverse keeps failing, the typed error carries the last server
     error once every attempt has failed.
     """
-    mock_discovery(respx_mock)
-    route = respx_mock.get(case.url).mock(
+    mock_discovery(httpx2_mock)
+    route = httpx2_mock.get(case.url).mock(
         side_effect=[httpx.Response(503) for _ in range(MAX_ATTEMPTS)]
     )
 
@@ -635,13 +638,15 @@ async def test_get_raises_once_retries_are_exhausted(
 
 @pytest.mark.asyncio
 async def test_docverse_missing_from_discovery(
-    respx_mock: respx.MockRouter, client: DocverseClient
+    httpx2_mock: respx.MockRouter, client: DocverseClient
 ) -> None:
     """If service discovery doesn't list Docverse, nothing is sent to it and
     the error says Docverse could not be found.
     """
-    mock_discovery(respx_mock, docverse=False)
-    route = respx_mock.post(PROJECTS_URL).mock(return_value=created_response())
+    mock_discovery(httpx2_mock, docverse=False)
+    route = httpx2_mock.post(PROJECTS_URL).mock(
+        return_value=created_response()
+    )
 
     with pytest.raises(DocverseNotDiscoveredError) as exc_info:
         await client.create_project(org="rubin", project=technote_project())

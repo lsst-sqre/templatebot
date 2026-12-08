@@ -106,7 +106,7 @@ class GitHubRepo:
             exists in the owner's account. Nothing is created.
         gidgethub.GitHubException
             Raised if GitHub refuses the repository for any other reason.
-        httpx.HTTPError
+        httpx2.HTTPError
             Raised if GitHub could not be reached.
         """
         # Construct arguments to GitHub
@@ -152,7 +152,7 @@ class GitHubRepo:
         ------
         gidgethub.GitHubException
             Raised if GitHub rejects the update.
-        httpx.HTTPError
+        httpx2.HTTPError
             Raised if GitHub could not be reached.
         """
         await self._github_client.patch(

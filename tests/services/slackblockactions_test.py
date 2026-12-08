@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import cast
 
-import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -91,7 +91,7 @@ def make_payload(
 
 
 async def select_template(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     *,
     action_id: str,
     template_name: str,
@@ -100,8 +100,8 @@ async def select_template(
     """Select a template from a template menu, returning the private
     metadata of the modal that opens for it.
     """
-    route = respx_mock.post(VIEWS_OPEN_URL).respond(json=OK)
-    async with httpx.AsyncClient() as http_client:
+    route = httpx2_mock.post(VIEWS_OPEN_URL).respond(json=OK)
+    async with httpx2.AsyncClient() as http_client:
         logger = structlog.get_logger("templatebot")
         service = SlackBlockActionsService(
             logger=logger,
@@ -132,7 +132,7 @@ async def test_file_template_selection_uses_configured_ref(
     configured_ref: str | None,
     expected_ref: str,
     monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The modal's template comes from the configured ref, and the modal
     carries that ref on to the view submission.
@@ -141,7 +141,7 @@ async def test_file_template_selection_uses_configured_ref(
     repo_manager = RecordingRepoManager()
 
     metadata = await select_template(
-        respx_mock,
+        httpx2_mock,
         action_id=SELECT_FILE_TEMPLATE_ACTION,
         template_name="copyright",
         repo_manager=repo_manager,
@@ -161,7 +161,7 @@ async def test_project_template_selection_uses_configured_ref(
     configured_ref: str | None,
     expected_ref: str,
     monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The modal's template comes from the configured ref, and the modal
     carries that ref on to the view submission.
@@ -170,7 +170,7 @@ async def test_project_template_selection_uses_configured_ref(
     repo_manager = RecordingRepoManager()
 
     metadata = await select_template(
-        respx_mock,
+        httpx2_mock,
         action_id=SELECT_PROJECT_TEMPLATE_ACTION,
         template_name="safir_fastapi_app",
         repo_manager=repo_manager,

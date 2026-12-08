@@ -26,7 +26,7 @@ DOCVERSE_API_URL = "https://roundtable.example.org/docverse/api"
 
 
 def mock_discovery(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     *,
     docverse: bool = True,
     gafaelfawr: bool = True,
@@ -35,7 +35,7 @@ def mock_discovery(
 
     Parameters
     ----------
-    respx_mock
+    httpx2_mock
         The respx router.
     docverse
         Whether discovery lists the internal ``docverse`` service, at
@@ -57,7 +57,7 @@ def mock_discovery(
     if docverse:
         internal["docverse"] = {"url": DOCVERSE_API_URL}
     register_mock_discovery(
-        respx_mock,
+        httpx2_mock,
         {"services": {"internal": internal}},
         base_url=REPERTOIRE_URL,
     )

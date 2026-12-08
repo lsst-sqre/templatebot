@@ -6,6 +6,7 @@ import json
 from typing import cast
 
 import httpx
+import httpx2
 import pytest
 import respx
 import structlog
@@ -30,7 +31,7 @@ USER_ID = "U12345678"
 
 
 def make_service(
-    http_client: httpx.AsyncClient, repo_manager: RecordingRepoManager
+    http_client: httpx2.AsyncClient, repo_manager: RecordingRepoManager
 ) -> TemplateRepoService:
     """Build a `TemplateRepoService` that posts to Slack through
     ``http_client`` and reads templates from ``repo_manager``.
@@ -65,13 +66,13 @@ async def test_file_template_menu_lists_templates_from_configured_ref(
     configured_ref: str | None,
     expected_ref: str,
     monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     configure_template_repo_ref(monkeypatch, configured_ref)
-    route = respx_mock.post(CHAT_POST_MESSAGE_URL).respond(json={"ok": True})
+    route = httpx2_mock.post(CHAT_POST_MESSAGE_URL).respond(json={"ok": True})
     repo_manager = RecordingRepoManager()
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         service = make_service(http_client, repo_manager)
         await service.handle_file_template_selection(
             user_id=USER_ID, channel_id=CHANNEL_ID, parent_ts=None
@@ -92,13 +93,13 @@ async def test_project_template_menu_lists_templates_from_configured_ref(
     configured_ref: str | None,
     expected_ref: str,
     monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     configure_template_repo_ref(monkeypatch, configured_ref)
-    route = respx_mock.post(CHAT_POST_MESSAGE_URL).respond(json={"ok": True})
+    route = httpx2_mock.post(CHAT_POST_MESSAGE_URL).respond(json={"ok": True})
     repo_manager = RecordingRepoManager()
 
-    async with httpx.AsyncClient() as http_client:
+    async with httpx2.AsyncClient() as http_client:
         service = make_service(http_client, repo_manager)
         await service.handle_project_template_selection(
             user_id=USER_ID, channel_id=CHANNEL_ID, parent_ts=None

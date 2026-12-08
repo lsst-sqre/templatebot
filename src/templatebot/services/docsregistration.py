@@ -14,7 +14,7 @@ from docverse.models import (
     ProjectCreate,
     ProjectGitHubBindingCreate,
 )
-from httpx import (
+from httpx2 import (
     ConnectError,
     ConnectTimeout,
     HTTPStatusError,
@@ -710,7 +710,7 @@ class DocverseDocsRegistrar(DocsRegistrar):
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails any other way, such as a server error
             that outlasts the retries.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         rubin.repertoire.RepertoireError
@@ -738,7 +738,7 @@ class DocverseDocsRegistrar(DocsRegistrar):
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails to list the projects, such as a server
             error that outlasts the retries.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         """
@@ -774,7 +774,7 @@ class DocverseDocsRegistrar(DocsRegistrar):
         templatebot.storage.docverseclient.DocverseApiError
             Raised if Docverse fails any other way, such as a server error
             that outlasts the retries.
-        httpx.TransportError
+        httpx2.TransportError
             Raised if Docverse could not be reached after the retries are
             exhausted.
         """

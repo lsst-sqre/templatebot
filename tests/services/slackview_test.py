@@ -762,17 +762,17 @@ async def submit_broken_technote(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
 async def test_broken_template_tells_the_user_it_is_at_fault(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A template that fails to render is a template bug, so the user hears
     that nothing was created, that the template is at fault, and that
     retrying will not help -- and that operators already know.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -798,12 +798,12 @@ async def test_broken_template_tells_the_user_it_is_at_fault(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
 async def test_broken_template_without_a_webhook_asks_for_a_report(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """With no alert webhook nobody has been notified, so the message must
     not claim otherwise; it asks the user to report the problem instead.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -819,15 +819,15 @@ async def test_broken_template_without_a_webhook_asks_for_a_report(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
 async def test_broken_template_alerts_the_operator_with_the_exception(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator gets the full abandoned-creation alert, with the render
     error and the cookiecutter error under it, so the template can be fixed.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -850,13 +850,13 @@ async def test_broken_template_alerts_the_operator_with_the_exception(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "_cookiecutter_config")
 async def test_broken_template_is_logged_as_an_abandoned_creation(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A broken template loses the submission like any other terminal
     failure: it keeps the error-level marker and propagates for FastStream's
     traceback, with the git ref from the modal reaching the render.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -913,17 +913,17 @@ async def submit_misannotated_technote(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_invalid_annotation_tells_the_user_the_template_is_misconfigured(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """An invalid ``templatebot`` block is a template bug found in preflight,
     so the user hears that the template is misconfigured, that nothing was
     created, and that retrying won't help -- and that operators know.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -949,12 +949,12 @@ async def test_invalid_annotation_tells_the_user_the_template_is_misconfigured(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_invalid_annotation_without_a_webhook_asks_for_a_report(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """With no alert webhook nobody has been notified, so the message asks
     the user to report the misconfigured template instead.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -970,15 +970,15 @@ async def test_invalid_annotation_without_a_webhook_asks_for_a_report(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_invalid_annotation_alerts_the_operator_with_the_exception(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator gets the abandoned-creation alert carrying the
     validation error, so the annotation can be fixed.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -1007,17 +1007,17 @@ async def test_invalid_annotation_alerts_the_operator_with_the_exception(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_docverse_not_configured_tells_the_user_nothing_was_created(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A Docverse-annotated template fails in preflight because Docverse
     registration isn't configured, which is a setup problem for operators:
     the user is told so, and that nothing was created.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -1099,21 +1099,21 @@ SETUP_PROBLEM_CASES = [
 async def test_docverse_org_setup_problem_is_not_the_users_to_fix(
     preflight: dict[str, Any],
     error: type[Exception],
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """An organization templatebot can't create projects in fails preflight
     with a setup problem: the user hears that nothing was created, that it
     isn't theirs to fix, and that operators know, and the error propagates.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, **preflight)
+    mock_docverse(httpx2_mock)
+    mock_docverse_preflight(httpx2_mock, **preflight)
 
     with pytest.raises(error):
         await submit_docverse_technote(
@@ -1137,20 +1137,20 @@ async def test_docverse_org_setup_problem_is_not_the_users_to_fix(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_unavailable_docverse_org_alerts_the_operator(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator gets the abandoned-creation alert naming the Docverse
     organization and Docverse's answer, and the marker log records it.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock, organization=safir_error(404, "not_found")
+        httpx2_mock, organization=safir_error(404, "not_found")
     )
 
     with (
@@ -1181,19 +1181,19 @@ async def test_unavailable_docverse_org_alerts_the_operator(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_docverse_role_without_admin_alert_names_the_missing_role(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator alert for a missing admin role names the organization,
     the admin role templatebot needs and the role it has.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, role="uploader")
+    mock_docverse(httpx2_mock)
+    mock_docverse_preflight(httpx2_mock, role="uploader")
 
     with pytest.raises(DocverseAdminRoleMissingError):
         await submit_docverse_technote(
@@ -1240,7 +1240,7 @@ async def submit_docverse_document(
 )
 async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
     deleted: bool,  # noqa: FBT001
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A slug the user chose that is already taken in Docverse, even by a
     soft-deleted project, stops the creation in preflight: the user hears
@@ -1248,12 +1248,12 @@ async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
     created, and the submission ends without an error.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock,
+        httpx2_mock,
         slug=DOCVERSE_DOCUMENT_SLUG,
         project=taken_docverse_project(
             slug=DOCVERSE_DOCUMENT_SLUG, deleted=deleted
@@ -1281,22 +1281,22 @@ async def test_taken_docverse_slug_tells_the_user_the_name_is_in_use(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_taken_docverse_slug_logs_a_warning_without_an_alert(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A taken slug the user chose is logged as a warning naming the
     organization, the slug and whether its project is soft-deleted. It is no
     incident, so there is no operator alert and no abandoned-creation
     marker.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock,
+        httpx2_mock,
         slug=DOCVERSE_DOCUMENT_SLUG,
         project=taken_docverse_project(
             slug=DOCVERSE_DOCUMENT_SLUG, deleted=True
@@ -1411,7 +1411,7 @@ UNUSABLE_VALUE_CASES = [
 @pytest.mark.parametrize("case", UNUSABLE_VALUE_CASES)
 async def test_unusable_chosen_value_tells_the_user_the_rule(
     case: UnusableValueCase,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A repository name or title the user chose that Docverse or Gafaelfawr
     can't use stops the creation in preflight: the user hears which value
@@ -1419,10 +1419,10 @@ async def test_unusable_chosen_value_tells_the_user_the_rule(
     submission ends without an error.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
 
     await submit_docverse_document(
         github_client, modal_values=case.modal_values
@@ -1448,20 +1448,20 @@ async def test_unusable_chosen_value_tells_the_user_the_rule(
 @pytest.mark.parametrize("case", UNUSABLE_VALUE_CASES)
 async def test_unusable_chosen_value_logs_a_warning_without_an_alert(
     case: UnusableValueCase,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A repository name or title the user chose that can't be used is
     theirs to change, so it is logged as a warning naming the repository
     and the unusable values, without an operator alert or an
     abandoned-creation marker.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
 
     with capture_logs() as logs:
         await submit_docverse_document(
@@ -1492,16 +1492,16 @@ async def test_unusable_chosen_value_logs_a_warning_without_an_alert(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_very_long_unusable_name_is_shortened_in_the_message(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A repository name too long to quote in full is shortened where the
     message names it, so the message stays within Slack's limits, and the
     name is still handed back in full with the submitted values.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     name = "d" * 3000
 
     await submit_docverse_document(
@@ -1539,7 +1539,7 @@ def docverse_technote_with_series(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_unusable_assigned_name_alerts_the_operator(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     tmp_path: Path,
 ) -> None:
     """For an auto-numbered template the user can't change the repository
@@ -1549,13 +1549,13 @@ async def test_unusable_assigned_name_alerts_the_operator(
     propagates.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     # A series this long names repositories whose Gafaelfawr bot usernames
     # are longer than Gafaelfawr allows.
     series = "TESTN" * 8
@@ -1607,19 +1607,19 @@ async def test_unusable_assigned_name_alerts_the_operator(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_unusable_title_of_an_auto_numbered_template_is_the_users(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The user enters the title even when templatebot assigns the
     repository name, so a title that can't be used is theirs to change: a
     message saying so and a warning, without an operator alert.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
 
     with capture_logs() as logs:
         await submit_docverse_technote(
@@ -1640,7 +1640,7 @@ async def test_unusable_title_of_an_auto_numbered_template_is_the_users(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_github_project_is_requested_by_the_submitting_user(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The Gafaelfawr GitHub project of a Docverse-annotated project records
@@ -1650,11 +1650,11 @@ async def test_github_project_is_requested_by_the_submitting_user(
     monkeypatch.setattr(
         "templatebot.services.template.GitClone", FakeGitClone()
     )
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
-    gafaelfawr_route = mock_gafaelfawr(respx_mock)
+    mock_docverse(httpx2_mock)
+    gafaelfawr_route = mock_gafaelfawr(httpx2_mock)
 
     await submit_view(
         template=ProjectTemplate(
@@ -1688,7 +1688,7 @@ async def submit_ltd_document(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_gafaelfawr_failure_tells_the_user_what_already_exists(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A Gafaelfawr project template that doesn't exist fails the creation
     once the repository exists. The user hears which step failed and that
@@ -1696,14 +1696,14 @@ async def test_gafaelfawr_failure_tells_the_user_what_already_exists(
     that operators know.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(
@@ -1727,16 +1727,16 @@ async def test_gafaelfawr_failure_tells_the_user_what_already_exists(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_partial_creation_without_a_webhook_asks_for_a_report(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """With no alert webhook nobody has been notified of what was left
     behind, so the message asks the user to report it instead.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(FakeGitHubClient())
@@ -1750,21 +1750,21 @@ async def test_partial_creation_without_a_webhook_asks_for_a_report(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_gafaelfawr_failure_alert_names_the_step_and_error_type(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator alert names the failed Gafaelfawr step, the repository
     that already exists, and Gafaelfawr's error type alongside the
     exception.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_gafaelfawr(
-        respx_mock, response=safir_error(409, "github_project_overlap")
+        httpx2_mock, response=safir_error(409, "github_project_overlap")
     )
 
     with pytest.raises(ProjectCreationError):
@@ -1792,15 +1792,15 @@ async def test_gafaelfawr_failure_alert_names_the_step_and_error_type(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_docverse_failure_reports_the_gafaelfawr_project(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A Docverse project that can't be created leaves the repository and
     the Gafaelfawr GitHub project behind, and the user hears about both.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock, response=safir_error(409, "conflict"))
+    mock_docverse(httpx2_mock, response=safir_error(409, "conflict"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(FakeGitHubClient())
@@ -1817,19 +1817,19 @@ async def test_docverse_failure_reports_the_gafaelfawr_project(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_docverse_failure_alert_shows_the_docverse_error_type(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator alert for a failed Docverse project names the Docverse
     step, the Gafaelfawr GitHub project already created, and Docverse's
     error type.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock, response=safir_error(409, "conflict"))
+    mock_docverse(httpx2_mock, response=safir_error(409, "conflict"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(
@@ -1856,20 +1856,20 @@ async def test_docverse_failure_alert_shows_the_docverse_error_type(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_failed_docverse_push_reports_every_created_resource(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     git_clone: FakeGitClone,
 ) -> None:
     """A push that fails after Docverse registration reports the repository,
     the Gafaelfawr GitHub project and the Docverse project, both to the user
     and in the operator alert.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     git_clone.push_error = RuntimeError("push failed")
 
     with pytest.raises(ProjectCreationError):
@@ -1897,20 +1897,20 @@ async def test_failed_docverse_push_reports_every_created_resource(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_failed_ltd_push_reports_the_ltd_product(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     git_clone: FakeGitClone,
 ) -> None:
     """A push that fails after LTD Keeper registration reports the
     repository and the LTD Keeper product, both to the user and in the
     operator alert.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_ltd_keeper(respx_mock, slug="testdoc")
+    mock_ltd_keeper(httpx2_mock, slug="testdoc")
     git_clone.push_error = RuntimeError("push failed")
 
     with pytest.raises(ProjectCreationError):
@@ -1934,7 +1934,7 @@ async def test_failed_ltd_push_reports_the_ltd_product(
 
 async def submit_with_unconfirmed_resource(
     resource: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     *,
     alert_webhook: str | None = None,
 ) -> None:
@@ -1948,28 +1948,30 @@ async def submit_with_unconfirmed_resource(
         times out; ``gafaelfawr``, the Gafaelfawr GitHub project's, which
         times out on every attempt; or ``ltd``, the request for the LTD
         Keeper product that LTD Keeper accepted, which fails.
-    respx_mock
+    httpx2_mock
         The respx router.
     alert_webhook
         The operator alert webhook, if any.
     """
-    timeout = httpx.ReadTimeout("timed out")
+    timeout = httpx2.ReadTimeout("timed out")
     match resource:
         case "docverse":
-            mock_docverse(respx_mock)
-            respx_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=timeout)
+            mock_docverse(httpx2_mock)
+            httpx2_mock.post(DOCVERSE_PROJECTS_URL).mock(side_effect=timeout)
             await submit_docverse_technote(
                 FakeGitHubClient(), alert_webhook=alert_webhook
             )
         case "gafaelfawr":
-            mock_docverse(respx_mock)
-            respx_mock.post(GAFAELFAWR_PROVISION_URL).mock(side_effect=timeout)
+            mock_docverse(httpx2_mock)
+            httpx2_mock.post(GAFAELFAWR_PROVISION_URL).mock(
+                side_effect=timeout
+            )
             await submit_docverse_technote(
                 FakeGitHubClient(), alert_webhook=alert_webhook
             )
         case "ltd":
-            mock_ltd_keeper(respx_mock, slug="testdoc")
-            respx_mock.get("https://keeper.lsst.codes/products/testdoc").mock(
+            mock_ltd_keeper(httpx2_mock, slug="testdoc")
+            httpx2_mock.get("https://keeper.lsst.codes/products/testdoc").mock(
                 return_value=httpx.Response(503)
             )
             await submit_ltd_document(
@@ -2009,17 +2011,17 @@ async def test_unconfirmed_resource_is_one_the_user_hears_may_exist(
     repo_url: str,
     heading: str,
     description: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A resource whose creation was requested but not confirmed is listed
     for the user apart from what was created, as one that may exist too.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
     with pytest.raises(ProjectCreationError):
-        await submit_with_unconfirmed_resource(resource, respx_mock)
+        await submit_with_unconfirmed_resource(resource, httpx2_mock)
 
     report = route.calls[-1].request.content.decode()
     may_exist = report.index("may exist too")
@@ -2039,22 +2041,22 @@ async def test_unconfirmed_resource_alert_asks_to_check_for_it(
     repo_url: str,
     heading: str,
     description: str,
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator alert gives a resource whose creation was requested but
     not confirmed a field marked as one that may exist, and asks the
     operator to check for it.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
     with pytest.raises(ProjectCreationError):
         await submit_with_unconfirmed_resource(
-            resource, respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+            resource, httpx2_mock, alert_webhook=ALERT_WEBHOOK_URL
         )
 
     request = alert_route.calls[-1].request
@@ -2068,20 +2070,20 @@ async def test_unconfirmed_resource_alert_asks_to_check_for_it(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_largest_partial_creation_alert_fits_slacks_field_limit(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The partial creation with the most fields -- a Docverse server error,
     which leaves the repository and the Gafaelfawr GitHub project created,
     the Docverse project that may exist and Docverse's error type -- still
     fits the 10 fields Slack allows in the operator alert.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock, response=safir_error(500, "internal_error"))
+    mock_docverse(httpx2_mock, response=safir_error(500, "internal_error"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(
@@ -2097,17 +2099,17 @@ async def test_largest_partial_creation_alert_fits_slacks_field_limit(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_partial_creation_is_logged_with_the_step_and_resources(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     git_clone: FakeGitClone,
 ) -> None:
     """The abandoned-creation marker of a failure after the repository
     exists carries the failed step and every created resource, with the
     step's own error as the error.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     git_clone.push_error = RuntimeError("push failed")
 
     with capture_logs() as logs, pytest.raises(ProjectCreationError):
@@ -2138,17 +2140,17 @@ async def test_partial_creation_is_logged_with_the_step_and_resources(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_partial_creation_log_carries_the_service_error_type(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A Gafaelfawr failure's marker log carries Gafaelfawr's error type
     alongside the failed step and the repository.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_gafaelfawr(
-        respx_mock, response=safir_error(409, "github_project_overlap")
+        httpx2_mock, response=safir_error(409, "github_project_overlap")
     )
 
     with capture_logs() as logs, pytest.raises(ProjectCreationError):
@@ -2172,17 +2174,17 @@ async def test_partial_creation_log_carries_the_service_error_type(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_partial_creation_log_names_what_may_exist(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The abandoned-creation marker names a Docverse project whose request
     timed out apart from the created resources, as one that may exist.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
     with capture_logs() as logs, pytest.raises(ProjectCreationError):
-        await submit_with_unconfirmed_resource("docverse", respx_mock)
+        await submit_with_unconfirmed_resource("docverse", httpx2_mock)
 
     markers = [
         entry
@@ -2204,21 +2206,21 @@ async def test_partial_creation_log_names_what_may_exist(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_preflight_failure_still_says_nothing_was_created(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A Docverse outage in preflight is no partial creation: the user still
     hears that nothing was created, and neither the alert nor the marker
     log names a failed step.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, organization=httpx.Response(503))
+    mock_docverse(httpx2_mock)
+    mock_docverse_preflight(httpx2_mock, organization=httpx.Response(503))
 
     with capture_logs() as logs, pytest.raises(DocverseApiError):
         await submit_docverse_technote(
@@ -2256,7 +2258,7 @@ async def submit_technote(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_recovered_serial_number_race_alerts_no_one(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A technote number taken by another creation is an ordinary race:
     the technote is created with the next number and the user gets the
@@ -2264,13 +2266,13 @@ async def test_recovered_serial_number_race_alerts_no_one(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testn-001"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_ltd_keeper(respx_mock, slug="testn-002")
+    mock_ltd_keeper(httpx2_mock, slug="testn-002")
 
     await submit_technote(github_client, alert_webhook=ALERT_WEBHOOK_URL)
 
@@ -2283,7 +2285,7 @@ async def test_recovered_serial_number_race_alerts_no_one(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_no_free_serial_number_tells_the_user_nothing_was_created(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """When every technote number tried is taken, the user hears that no
     free number was found, which numbers were tried, and that nothing was
@@ -2291,10 +2293,10 @@ async def test_no_free_serial_number_tells_the_user_nothing_was_created(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testn-001", "testn-002", "testn-003"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -2316,7 +2318,7 @@ async def test_no_free_serial_number_tells_the_user_nothing_was_created(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """The operator gets the abandoned-creation alert, with the serial
     numbers that were tried and why each was skipped, and the marker log
@@ -2324,10 +2326,10 @@ async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testn-001", "testn-002", "testn-003"}
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -2359,7 +2361,7 @@ async def test_no_free_serial_number_alerts_the_operator_with_the_numbers(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_taken_repository_name_tells_the_user_it_exists(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A repository name the user chose that already exists on GitHub stops
     the creation: the user hears that the name exists and that nothing was
@@ -2367,7 +2369,7 @@ async def test_taken_repository_name_tells_the_user_it_exists(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testapp"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -2392,7 +2394,7 @@ async def test_taken_repository_name_tells_the_user_it_exists(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_taken_repository_name_logs_a_warning_without_an_alert(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A taken name the user chose is theirs to change, so it is logged as
     a warning naming the repository, without an operator alert or an
@@ -2400,10 +2402,10 @@ async def test_taken_repository_name_logs_a_warning_without_an_alert(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testapp"}
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -2434,7 +2436,7 @@ async def test_taken_repository_name_logs_a_warning_without_an_alert(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_skipped_docverse_slug_alerts_the_operator_and_succeeds(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A technote number skipped because its Docverse slug is taken doesn't
     stop the creation: the user gets the usual reply for the next number,
@@ -2442,17 +2444,17 @@ async def test_skipped_docverse_slug_alerts_the_operator_and_succeeds(
     not an abandoned-creation alert.
     """
     github_client = FakeGitHubClient()
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock, project=taken_docverse_project(deleted=True)
+        httpx2_mock, project=taken_docverse_project(deleted=True)
     )
-    mock_docverse_slug(respx_mock, "testn-002")
+    mock_docverse_slug(httpx2_mock, "testn-002")
 
     await submit_docverse_technote(
         github_client, alert_webhook=ALERT_WEBHOOK_URL
@@ -2471,7 +2473,7 @@ async def test_skipped_docverse_slug_alerts_the_operator_and_succeeds(
 
 
 async def submit_docverse_technote_without_a_free_number(
-    respx_mock: respx.MockRouter, *, alert_webhook: str | None = None
+    httpx2_mock: respx.MockRouter, *, alert_webhook: str | None = None
 ) -> None:
     """Submit a Docverse technote modal whose every number tried is taken:
     ``testn-001`` by a project in Docverse, ``testn-002`` by another
@@ -2480,11 +2482,11 @@ async def submit_docverse_technote_without_a_free_number(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testn-002"}
-    mock_docverse(respx_mock)
-    mock_docverse_preflight(respx_mock, project=taken_docverse_project())
-    mock_docverse_slug(respx_mock, "testn-002")
+    mock_docverse(httpx2_mock)
+    mock_docverse_preflight(httpx2_mock, project=taken_docverse_project())
+    mock_docverse_slug(httpx2_mock, "testn-002")
     mock_docverse_slug(
-        respx_mock,
+        httpx2_mock,
         "testn-003",
         project=taken_docverse_project(slug="testn-003", deleted=True),
     )
@@ -2494,22 +2496,22 @@ async def submit_docverse_technote_without_a_free_number(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_no_free_serial_number_tells_the_user_why_each_was_taken(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """When numbers are skipped for Docverse slugs as well as GitHub names,
     the user hears, for each name tried, where it was already taken, and
     that nothing was created.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
     with pytest.raises(NoFreeSerialNumberError):
         await submit_docverse_technote_without_a_free_number(
-            respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+            httpx2_mock, alert_webhook=ALERT_WEBHOOK_URL
         )
 
     # The opening status update, then the report -- and nothing after it.
@@ -2536,22 +2538,22 @@ async def test_no_free_serial_number_tells_the_user_why_each_was_taken(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_no_free_serial_number_alert_says_why_each_was_skipped(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Each number skipped for its Docverse slug gets its own informational
     alert, and the abandoned-creation alert lists every number tried with
     why it was skipped.
     """
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
     with pytest.raises(NoFreeSerialNumberError):
         await submit_docverse_technote_without_a_free_number(
-            respx_mock, alert_webhook=ALERT_WEBHOOK_URL
+            httpx2_mock, alert_webhook=ALERT_WEBHOOK_URL
         )
 
     # One alert for each Docverse skip, then the abandoned creation.
@@ -2616,21 +2618,21 @@ def escaped(value: str) -> str:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_long_values_still_report_a_partial_creation(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A submitted value too long for one Slack block doesn't cost the
     report of a creation that failed after its repository was created: the
     marker log and the operator alert name the repository, and the user's
     message carries every value, split across blocks Slack accepts.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with capture_logs() as logs, pytest.raises(ProjectCreationError):
         await submit_docverse_technote(
@@ -2660,21 +2662,21 @@ async def test_long_values_still_report_a_partial_creation(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_long_values_still_report_a_preflight_failure(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A submitted value too long for one Slack block doesn't cost the
     report of a preflight failure: the marker log and the operator alert
     are there, and the user's message carries every value.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock, organization=safir_error(404, "not_found")
+        httpx2_mock, organization=safir_error(404, "not_found")
     )
 
     with (
@@ -2705,14 +2707,14 @@ async def test_long_values_still_report_a_preflight_failure(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_long_values_still_report_a_taken_repository_name(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A submitted value too long for one Slack block doesn't cost the user
     the message that the repository name they chose is taken.
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testapp"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -2736,17 +2738,17 @@ async def test_long_values_still_report_a_taken_repository_name(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_long_values_still_report_a_taken_docverse_slug(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A submitted value too long for one Slack block doesn't cost the user
     the message that the document name they chose is taken in Docverse.
     """
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
+    mock_docverse(httpx2_mock)
     mock_docverse_preflight(
-        respx_mock,
+        httpx2_mock,
         slug=DOCVERSE_DOCUMENT_SLUG,
         project=taken_docverse_project(slug=DOCVERSE_DOCUMENT_SLUG),
     )
@@ -2769,16 +2771,16 @@ async def test_long_values_still_report_a_taken_docverse_slug(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep")
 async def test_long_values_still_report_an_unknown_author_id(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """A submitted value too long for one Slack block doesn't cost the user
     their guidance for an unknown author ID, nor the operator the alert.
     """
-    respx_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.get(AUTHOR_LOOKUP_URL).mock(return_value=httpx.Response(404))
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
 
@@ -2809,7 +2811,7 @@ been seen at around 13,200 characters.
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_too_many_long_values_are_visibly_cut_off(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
 ) -> None:
     """Values too long to show in one Slack message, even split across
     blocks, are cut off with a note saying so, and the message stays small
@@ -2817,7 +2819,7 @@ async def test_too_many_long_values_are_visibly_cut_off(
     """
     github_client = FakeGitHubClient()
     github_client.taken = {"testapp"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
     long_values = {f"field_{i:02d}": LONG_VALUE for i in range(20)}
@@ -2845,7 +2847,7 @@ def explode(*args: Any, **kwargs: Any) -> NoReturn:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_failing_user_message_leaves_the_log_and_the_alert(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A bug building the user's message costs the operator neither the
@@ -2855,14 +2857,14 @@ async def test_failing_user_message_leaves_the_log_and_the_alert(
     monkeypatch.setattr(
         SlackViewService, "_format_partial_creation_message", explode
     )
-    respx_mock.post(CHAT_UPDATE_URL).mock(
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with (
         capture_logs() as logs,
@@ -2897,7 +2899,7 @@ async def test_failing_user_message_leaves_the_log_and_the_alert(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_failing_user_message_falls_back_to_a_generic_one(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the user's message can't be built, they still hear that
@@ -2907,11 +2909,11 @@ async def test_failing_user_message_falls_back_to_a_generic_one(
     monkeypatch.setattr(
         SlackViewService, "_format_partial_creation_message", explode
     )
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with pytest.raises(ProjectCreationError):
         await submit_docverse_technote(FakeGitHubClient())
@@ -2930,7 +2932,7 @@ async def test_failing_user_message_falls_back_to_a_generic_one(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_failing_user_message_for_a_taken_name_is_logged(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A bug building the message for a taken repository name leaves its
@@ -2942,7 +2944,7 @@ async def test_failing_user_message_for_a_taken_name_is_logged(
     )
     github_client = FakeGitHubClient()
     github_client.taken = {"testapp"}
-    route = respx_mock.post(CHAT_UPDATE_URL).mock(
+    route = httpx2_mock.post(CHAT_UPDATE_URL).mock(
         return_value=httpx.Response(200, json=OK)
     )
 
@@ -2965,7 +2967,7 @@ async def test_failing_user_message_for_a_taken_name_is_logged(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_retry_sleep", "git_clone")
 async def test_unexpected_delivery_error_does_not_mask_the_original_error(
-    respx_mock: respx.MockRouter,
+    httpx2_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unexpected error delivering the user's message, beyond the Slack
@@ -2980,14 +2982,14 @@ async def test_unexpected_delivery_error_does_not_mask_the_original_error(
     monkeypatch.setattr(
         SlackWebApiClient, "send_chat_post_message", broken_post
     )
-    respx_mock.post(CHAT_UPDATE_URL).mock(
-        side_effect=httpx.ReadTimeout("timed out")
+    httpx2_mock.post(CHAT_UPDATE_URL).mock(
+        side_effect=httpx2.ReadTimeout("timed out")
     )
-    alert_route = respx_mock.post(ALERT_WEBHOOK_URL).mock(
+    alert_route = httpx2_mock.post(ALERT_WEBHOOK_URL).mock(
         return_value=httpx.Response(200, text="ok")
     )
-    mock_docverse(respx_mock)
-    mock_gafaelfawr(respx_mock, response=safir_error(404, "not_found"))
+    mock_docverse(httpx2_mock)
+    mock_gafaelfawr(httpx2_mock, response=safir_error(404, "not_found"))
 
     with capture_logs() as logs, pytest.raises(ProjectCreationError):
         await submit_docverse_technote(
