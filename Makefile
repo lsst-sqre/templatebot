@@ -17,10 +17,13 @@ init:
 .PHONY: update
 update: update-deps init
 
+# "--freeze" keeps each prek hook pinned to a commit in
+# .pre-commit-config.yaml. Without it, "prek autoupdate" replaces the commits
+# with tags.
 .PHONY: update-deps
 update-deps:
 	uv lock --upgrade
-	uv run --only-group=lint prek autoupdate
+	uv run --only-group=lint prek autoupdate --freeze
 	./scripts/update-uv-version.sh
 
 .PHONY: lint
