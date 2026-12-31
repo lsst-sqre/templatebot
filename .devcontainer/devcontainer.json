@@ -15,7 +15,7 @@
   "remoteUser": "vscode",
   "privileged": true,
   // Mirrors the README/Makefile bootstrap: frozen sync of all groups +
-  // pre-commit hook install.
+  // `prek install` for the Git hooks.
   "postCreateCommand": "make init",
   "customizations": {
     "vscode": {

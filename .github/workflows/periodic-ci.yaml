@@ -7,8 +7,11 @@ name: Periodic CI
 
 env:
   # Current supported uv version. The uv documentation recommends pinning
-  # this. The version should match the version used in .pre-commit-config.yaml
-  # and frozen in uv.lock. It is updated by make update-deps.
+  # this. "make update-deps" sets it to the newest uv release, which it has
+  # also just locked in uv.lock. The uv-lock hook in .pre-commit-config.yaml
+  # can be at another uv release: "make update-deps" and Dependabot move a
+  # hook only to a tag that is at least seven days old. No job compares the
+  # versions.
   UV_VERSION: "0.13.13"
 
 "on":
