@@ -10,27 +10,27 @@ Development uses [uv](https://docs.astral.sh/uv/) (0.11.x) and Python 3.14 (see 
 
 ### Setup
 ```bash
-make init          # uv sync --frozen --all-groups + install pre-commit hooks
+make init          # uv sync --frozen --all-groups + install the Git hooks (prek install)
 make update        # update-deps then init
-make update-deps   # Update uv.lock + pre-commit hooks + scripts/update-uv-version.sh
+make update-deps   # Update uv.lock + prek hooks (releases at least 7 days old) + scripts/update-uv-version.sh
 ```
 
 ### Make targets (convenience wrappers)
 ```bash
 make help          # List the available targets
-make lint          # Lint the code with pre-commit
+make lint          # Lint the code with prek
 make typing        # Run mypy
 make test          # Run the test suite (requires Docker for Kafka)
 make run           # Run the application in development mode
 ```
 
-The `lint` target delegates to `uv run --only-group=lint pre-commit run --all-files`; `typing`, `test`, and `run` delegate to the corresponding nox sessions.
+The `lint` target delegates to `uv run --only-group=lint prek run --all-files`; `typing`, `test`, and `run` delegate to the corresponding nox sessions.
 
 ### Testing and Linting (via nox)
 nox is installed in its own dependency group, so invoke it through uv:
 ```bash
 uv run --only-group=nox nox                                          # Run all default sessions (lint, typing, test)
-uv run --only-group=nox nox -s lint                                  # Pre-commit hooks
+uv run --only-group=nox nox -s lint                                  # Run the hooks with prek
 uv run --only-group=nox nox -s typing                                # mypy
 uv run --only-group=nox nox -s test                                  # pytest (requires Docker for Kafka testcontainer)
 uv run --only-group=nox nox -s test-coverage                         # pytest + coverage report (used in CI)
@@ -69,7 +69,9 @@ uv run --only-group=nox nox -s scriv-collect -- --add --version X.Y.Z  # Collect
 
 - **Python 3.14** (`.python-version`)
 - **Line length**: 79 characters
-- **Ruff**: `select = ["ALL"]` with curated ignores (see `ruff-shared.toml`). Format and lint via pre-commit.
+- **Ruff**: `select = ["ALL"]` with curated ignores (see `ruff-shared.toml`). Format and lint via the prek hooks.
+- **Hooks**: prek runs the hooks in `.pre-commit-config.yaml` (`ruff-check`, `ruff-format`, pre-commit-hooks v6, and `uv-lock`); `pre-commit` is not installed. Each hook repository is pinned to a commit SHA with a `# frozen: <tag>` comment. Update the pins with `make update-deps` (`prek autoupdate --freeze --cooldown-days 7`, with the `--exclude-tag` patterns in `PREK_EXCLUDE_TAGS` that skip pre-release tags); **never run a plain `prek autoupdate`**, which puts tags back and takes pre-releases. A pinned hook still installs its tool from PyPI.
+- **Dependency updates**: Dependabot opens monthly grouped pull requests for the GitHub Actions, the Docker base image, `uv` (the dependencies that `pyproject.toml` names, together with `uv.lock`) and `pre-commit` (the hook pins). Each of these updates waits seven days before it takes a release; security updates don't wait. `make update-deps` applies the same wait to `uv.lock`, to the hooks and to uv itself, except for the packages in `UV_COOLDOWN_EXEMPT` in the `Makefile` (the ones Rubin publishes: rubin-squarebot, safir, safir-logging, templatekit; add a name there to exempt another). A package that is only in `uv.lock` moves with `make update-deps` or a Dependabot security update. `UV_VERSION` in the workflows and the uv image in the `Dockerfile` move **only** with `make update-deps`; nothing compares them with the `uv` pin in `uv.lock` or the `uv-lock` hook, which Dependabot can raise on its own. `make update-deps` moves a locked release that is less than seven days old back to an older one unless the package is exempt; `uv lock --upgrade-package <name>` takes it again. When the wait blocks a release that is needed (`make update-deps` fails with "No solution found", or moves the release back), follow "When the wait blocks a release you need" in `README.md`, which exempts the package for a short time and pins it. Don't set `exclude-newer` under `[tool.uv]`: it would also apply to Dependabot's uv runs and to every `uv sync`.
 - **mypy**: Strict — `disallow_untyped_defs`, `disallow_incomplete_defs`, Pydantic plugin enabled.
 - **Docstrings**: NumPy convention. Not required for handlers (`D103` ignored) or tests.
 - **pytest**: `asyncio_mode = "strict"` — all async tests/fixtures need `@pytest.mark.asyncio`. Test files named `*_test.py`.
