@@ -58,14 +58,9 @@ old, which is the one it has just locked in `uv.lock`.
 The packages that Rubin Observatory publishes are exempt from this wait, so
 `make update-deps` takes their newest release. They are listed in the
 `UV_COOLDOWN_EXEMPT` variable of the `Makefile`: rubin-squarebot, safir,
-safir-logging and templatekit. To exempt another package, add its name to that
-variable.
-
-Because of the wait, a package whose locked release is less than seven days
-old moves back to an older release when you run `make update-deps`, unless the
-package is exempt. This can happen to a release that a Dependabot security
-update has just locked. To take the newer release of that package again, run
-`uv lock --upgrade-package <name>` after `make update-deps`.
+safir-logging and templatekit. To exempt another package for good, add its name
+to that variable. To exempt a package for a short time, see
+[When the wait blocks a release you need](#when-the-wait-blocks-a-release-you-need).
 
 prek runs the hooks in `.pre-commit-config.yaml`. Each hook repository is
 pinned to a commit, and a comment names the tag of that commit:
@@ -106,3 +101,50 @@ Dependabot doesn't update these:
   of the `uv-lock` hook, past the uv version that the workflows install.
   Nothing compares these versions, and the next `make update-deps` updates all
   of them.
+
+#### When the wait blocks a release you need
+
+`make update-deps` cannot take a release that is less than seven days old
+unless the package is exempt. You see that in two ways:
+
+- `pyproject.toml` requires such a release, because you or a Dependabot
+  security update raised a requirement. `make update-deps` stops with
+  "No solution found", and the Periodic CI workflow, which runs it, fails
+  until the release is seven days old.
+- `uv.lock` holds such a release and `pyproject.toml` does not require it, for
+  example after a Dependabot security update of a package that only the lock
+  names. `make update-deps` moves the package back to an older release.
+  `uv lock --upgrade-package <name>` after `make update-deps` takes the newest
+  release of the package again, but the next `make update-deps` moves it back.
+
+To keep the release, exempt the package for now and pin it, in one commit:
+
+1. In the `Makefile`, below the `UV_COOLDOWN_EXEMPT` list:
+
+   ```make
+   # Temporary: example-package 1.2.3 (released 2027-01-05).
+   # Remove with its constraint in pyproject.toml after 2027-01-12:
+   # https://github.com/lsst-sqre/templatebot/issues/<number>
+   UV_COOLDOWN_EXEMPT += example-package
+   ```
+
+2. In `pyproject.toml`, add a `[tool.uv]` table (the file has none yet):
+
+   ```toml
+   [tool.uv]
+   # Temporary: see UV_COOLDOWN_EXEMPT in the Makefile.
+   constraint-dependencies = ["example-package==1.2.3"]
+   ```
+
+   The pin is needed. An exempt package gets its newest release with no wait,
+   so without the pin a later `make update-deps` could take a release that is
+   newer than the one you checked.
+
+3. Open an issue to remove both, and link it in the `Makefile` comment.
+
+Then run `make update-deps`, or `uv lock` to change nothing else, and put
+`uv.lock` in the same commit. `uv.lock` records the constraint, and the
+`uv-lock` hook fails until it does.
+
+When the release is seven days old, delete the `+=` line with its comment and
+the constraint, and run `make update-deps`.
